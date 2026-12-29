@@ -1,0 +1,483 @@
+"""Tests hors ligne de l'hébergement VPS (sans vrai VPS ni coffre Windows réel).
+
+Couvre : configuration/bundle du bot autonome, script d'installation, bot autonome hors ligne
+(magasin SQLite + configuration lisible par le moteur runtime), et le transport SSH complet
+(paramiko) contre un faux serveur SSH local qui simule un VPS Linux (systemd).
+"""
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+TMP = tempfile.mkdtemp(prefix="nx_vps_test_")
+os.environ["NXDISBUILD_DATA_DIR"] = TMP
+
+
+class FakeVault:
+    """Coffre en mémoire : les tests ne touchent jamais au Gestionnaire d'identification Windows."""
+
+    def __init__(self):
+        self.data: dict[str, str] = {}
+        self.available = True
+        self.backend_label = "Coffre de test"
+
+    def set_secret(self, name, value):
+        self.data[name] = str(value).strip()
+
+    def get_secret(self, name):
+        return self.data.get(name)
+
+    def delete_secret(self, name):
+        self.data.pop(name, None)
+
+    def has_secret(self, name):
+        return name in self.data
+
+
+class MockVps:
+    """Faux serveur SSH paramiko simulant un VPS Linux (root, systemd, journal)."""
+
+    def __init__(self):
+        import paramiko
+        self.paramiko = paramiko
+        self.host_key = paramiko.RSAKey.generate(2048)
+        self.password = "secret-vps"
+        self.commands: list[str] = []
+        self.files: dict[str, str] = {}
+        self.scripts: list[str] = []
+        self.state = "not_installed"
+        self.tmp_removed = False
+        self.install_ok = True
+        self.privileged = True
+        self.has_systemd = True
+        self.has_python = True
+        self.os_name = "Mock Linux 1.0"
+        self.log_lines = ["ligne de journal 1", "ligne de journal 2"]
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.sock.settimeout(0.2)
+        self.port = self.sock.getsockname()[1]
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def close(self):
+        self._stop.set()
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+        self._thread.join(timeout=3)
+
+    # ------------------------------------------------------------------ serveur
+    def _serve(self):
+        pk = self.paramiko
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                self._handle_conn(conn)
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _handle_conn(self, conn):
+        pk = self.paramiko
+        server = self
+
+        class Iface(pk.ServerInterface):
+            def __init__(self):
+                self.pending: dict[int, str] = {}
+
+            def get_allowed_auths(self, username):
+                return "password"
+
+            def check_auth_password(self, username, password):
+                if username == "root" and password == server.password:
+                    return pk.AUTH_SUCCESSFUL
+                return pk.AUTH_FAILED
+
+            def check_channel_request(self, kind, chanid):
+                if kind == "session":
+                    return pk.OPEN_SUCCEEDED
+                return pk.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+            def check_channel_exec_request(self, channel, command):
+                self.pending[channel.get_id()] = command.decode("utf-8", "replace")
+                return True
+
+        iface = Iface()
+        transport = pk.Transport(conn)
+        transport.add_server_key(self.host_key)
+        try:
+            transport.start_server(server=iface)
+        except Exception:
+            return
+        while not self._stop.is_set() and transport.is_active():
+            chan = transport.accept(0.2)
+            if chan is None:
+                continue
+            # La demande exec peut arriver juste après l'ouverture du canal : on l'attend.
+            deadline = time.time() + 5.0
+            cmd = iface.pending.get(chan.get_id())
+            while cmd is None and time.time() < deadline:
+                time.sleep(0.01)
+                cmd = iface.pending.get(chan.get_id())
+            if cmd is None:
+                try:
+                    chan.close()
+                except Exception:
+                    pass
+                continue
+            try:
+                self._exec(chan, cmd)
+            except Exception:
+                pass
+            finally:
+                iface.pending.pop(chan.get_id(), None)
+                try:
+                    chan.close()
+                except Exception:
+                    pass
+        try:
+            transport.close()
+        except Exception:
+            pass
+
+    def _read_all(self, chan):
+        data = b""
+        try:
+            chan.settimeout(5.0)
+        except Exception:
+            pass
+        while True:
+            try:
+                chunk = chan.recv(65536)
+            except Exception:
+                break
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    def _exec(self, chan, cmd):
+        stdin = self._read_all(chan)
+        code, out = self._dispatch(cmd, stdin)
+        self.commands.append(cmd)
+        if out:
+            chan.sendall(out.encode("utf-8"))
+        chan.send_exit_status(code)
+        time.sleep(0.05)
+
+    def _dispatch(self, cmd, stdin):
+        text = stdin.decode("utf-8", "replace")
+        if cmd.startswith("mktemp -d"):
+            return 0, "/tmp/nxdisbuild.Mock1\n"
+        if "&& cat > " in cmd:
+            path = cmd.rsplit("&& cat > ", 1)[1].strip()
+            if path.startswith("'") and path.endswith("'"):
+                path = path[1:-1].replace("'\"'\"'", "'")
+            self.files[path] = text
+            return 0, ""
+        if cmd == "sh -s":
+            self.scripts.append(text)
+            if not self.install_ok:
+                return 1, ("NX_STEP:Installation de la bibliothèque discord.py…\n"
+                           "NX_ERR:ERROR: Could not find a version that satisfies the requirement discord.py (test)\n"
+                           "NX_ERR:Installation de la bibliothèque discord.py impossible (test).\n")
+            self.state = "active"
+            return 0, ("NX_STEP:Python 3.12 détecté.\n"
+                       "NX_STEP:Installation des fichiers du bot…\n"
+                       "NX_STEP:Configuration du service systemd…\n"
+                       "NX_STATE=active\nNX_INSTALL_OK\n")
+        if cmd.startswith("rm -rf ") and "nxdisbuild" in cmd:
+            self.tmp_removed = True
+            return 0, ""
+        if "NX_PING=" in cmd:
+            lines = ["NX_PING=root", f"NX_OS={self.os_name}", "NX_UID=0" if self.privileged else "NX_UID=1000",
+                     "NX_PRIV=yes" if self.privileged else "NX_PRIV=no",
+                     "NX_PY=Python 3.12.3" if self.has_python else "NX_PY=none",
+                     "NX_SYSTEMD=yes" if self.has_systemd else "NX_SYSTEMD=no",
+                     "NX_DISK=41943040", "NX_MEM=2097152", "NX_DONE=1"]
+            return 0, "\n".join(lines) + "\n"
+        if "systemctl disable --now" in cmd:
+            self.state = "not_installed"
+            return 0, "NX_UNINSTALL_OK\nNX_STATE=not_installed\n"
+        if 'systemctl start "$SVC"' in cmd:
+            if self.state == "not_installed":
+                return 2, "NX_ERR:Le bot n'est pas installé sur ce VPS. Cliquez d'abord sur « Installer sur le VPS »."
+            self.state = "active"
+            return 0, "NX_STATE=active\n"
+        if 'systemctl stop "$SVC"' in cmd:
+            if self.state == "not_installed":
+                return 2, "NX_ERR:Le bot n'est pas installé sur ce VPS. Cliquez d'abord sur « Installer sur le VPS »."
+            self.state = "inactive"
+            return 0, "NX_STATE=inactive\n"
+        if "journalctl -u \"$SVC\"" in cmd and "NX_ENABLED=" not in cmd:
+            if self.state == "not_installed":
+                return 2, "NX_ERR:Le bot n'est pas installé sur ce VPS.\n"
+            return 0, "\n".join(self.log_lines) + "\n"
+        if "NX_ENABLED=" in cmd:
+            if self.state == "not_installed" or "nxdisbuild-bot-1.service" not in cmd:
+                return 0, "NX_STATE=not_installed\n"
+            return 0, f"NX_STATE={self.state}\nNX_ENABLED=enabled\nNX_SINCE=Mon 2026-12-29 10:00:00 UTC\n"
+        return 0, ""
+
+
+def _check(cond, msg=""):
+    if not cond:
+        raise AssertionError(msg or "échec")
+
+
+def main() -> int:
+    from core.context import AppContext
+    from core import vps
+
+    ctx = AppContext(TMP)
+    ctx.vault = FakeVault()
+    try:
+        from templates.library import build_template_plan
+        sid = ctx.create_server(build_template_plan("support"), template="support", source="test")
+        ts_rows = ctx.db.list_ticket_systems(sid)
+        _check(ts_rows, "aucun système de tickets dans le modèle support")
+        tkey = ts_rows[0]["key"]
+        ctx.apply_deploy_report(sid, {
+            "guild_id": "111", "guild_name": "Serveur test",
+            "channels_map": {"regles": "222", "tickets": "333"}, "roles_map": {"staff": "444"},
+            "messages": [{"channel_id": "333", "channel_key": "tickets", "message_id": "900001", "content_hash": "h", "ticket_key": tkey}],
+        })
+        bot_id = ctx.db.add_bot("Bot VPS test", None)
+        token_ref = f"bot_token_{bot_id}"
+        ctx.vault.set_secret(token_ref, "x" * 59)
+        ctx.db.update_bot(bot_id, token_ref=token_ref, application_id="123456789012345678", username="botvps")
+        bot = ctx.db.get_bot(bot_id)
+        _check(vps.bot_host_mode(bot) == "local")
+        print("[1] mode d'hébergement : OK")
+
+        # --- Configuration (paramètres non secrets + coffre simulé)
+        cfg0 = vps.VpsConfig(host="127.0.0.1", port=2222, user="root", auth="password", password="secret-vps")
+        vps.save_config(ctx, cfg0)
+        loaded = vps.load_config(ctx)
+        _check(loaded.host == "127.0.0.1" and loaded.port == 2222 and loaded.password == "secret-vps" and vps.is_configured(loaded))
+        _check(ctx.db.all_settings().get("vps_password") is None, "mot de passe écrit dans les paramètres !")
+        _check("secret-vps" not in json.dumps(ctx.db.all_settings()), "secret présent dans les paramètres !")
+        _check(vps.VpsConfig().problems(), "configuration vide acceptée")
+        # clé SSH
+        key_file = os.path.join(TMP, "id_test")
+        with open(key_file, "w") as fh:
+            fh.write("fake")
+        cfgk = vps.VpsConfig(host="vps.exemple.com", port=22, user="ubuntu", auth="key", key_path=key_file, passphrase="phrase")
+        vps.save_config(ctx, cfgk)
+        loaded = vps.load_config(ctx)
+        _check(loaded.auth == "key" and loaded.key_path == key_file and loaded.passphrase == "phrase" and not loaded.password)
+        _check(not ctx.vault.has_secret("vps_password"), "ancien mot de passe conservé en mode clé")
+        # retour au mot de passe
+        vps.save_config(ctx, cfg0)
+        loaded = vps.load_config(ctx)
+        _check(loaded.auth == "password" and loaded.password == "secret-vps" and not ctx.vault.has_secret(vps.VPS_PASSPHRASE_SECRET))
+        print("[2] configuration VPS (coffre + paramètres) : OK")
+
+        # --- Choix d'hébergement par bot
+        vps.update_bot_meta(ctx.db, bot_id, host="vps")
+        bot = ctx.db.get_bot(bot_id)
+        _check(vps.bot_host_mode(bot) == "vps")
+        print("[3] hébergement par bot : OK")
+
+        # --- Bundle + configuration distante
+        rc = vps.build_remote_config(ctx, bot)
+        _check("111" in rc["guilds"] and rc["guilds"]["111"]["channels"]["channels"]["regles"] == "222", "config de guilde absente du bundle")
+        _check(rc["guilds"]["111"]["channels"]["roles"]["staff"] == "444")
+        _check(any(t.get("panel_message_id") == "900001" for t in rc["ticket_systems"]), "panneau de tickets absent")
+        fp1 = vps.config_fingerprint(rc, token="x" * 59)
+        bundle = vps.build_bundle(ctx, bot)
+        _check(json.loads(bundle["config.json"])["token"] == "x" * 59)
+        for name in ("run_bot.py", "config.json", "nx_discord/__init__.py", "nx_discord/rest.py", "nx_discord/runtime.py",
+                     "core/__init__.py", "core/plan.py", "core/permissions.py", "core/utils.py",
+                     "generators/__init__.py", "generators/content.py"):
+            _check(name in bundle and bundle[name], f"fichier absent du bundle : {name}")
+        script = vps.install_script(bot_id, "/tmp/nxdisbuild.Test1")
+        _check(f"BOT_ID={bot_id}" in script and 'SVC="nxdisbuild-bot-${BOT_ID}.service"' in script
+               and "systemctl restart" in script and "chmod 600" in script, "script d'installation incomplet")
+        sh = shutil.which("sh") or shutil.which("bash")
+        if sh:
+            p = subprocess.run([sh, "-n"], input=script.encode("utf-8"), capture_output=True)
+            _check(p.returncode == 0, "syntaxe du script d'installation invalide : " + p.stderr.decode("utf-8", "replace"))
+        print(f"[4] bundle ({len(bundle)} fichiers) et script d'installation : OK")
+
+        # --- Bot autonome hors ligne : magasin local + configuration lue par le moteur runtime
+        app_dir = os.path.join(TMP, "bot_app")
+        for rel, data in bundle.items():
+            dst = os.path.join(app_dir, *rel.split("/"))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as fh:
+                fh.write(data)
+        spec = importlib.util.spec_from_file_location("nx_remote_runner_test", os.path.join(app_dir, "run_bot.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        store = mod.RemoteStore(json.loads(bundle["config.json"]), state_path=os.path.join(app_dir, "state.db"))
+        from core.engine import engine_module
+        rt = engine_module("runtime")
+        client = rt.RuntimeClient.__new__(rt.RuntimeClient)
+        client.db = store
+        client._cfg_cache = {}
+        gcfg = client._guild_config("111")
+        _check(gcfg and gcfg["_channels"]["regles"] == "222" and gcfg["_roles"]["staff"] == "444", "config de guilde illisible par le moteur")
+        _check(gcfg.get("welcome") is not None and gcfg.get("moderation") is not None)
+        row = store.find_ticket_system_by_panel("900001")
+        _check(row and row["key"] and json.loads(row["config_json"]), "système de tickets introuvable par panneau")
+        _check(store.find_ticket_system_by_panel("nope") is None)
+        _check(len(store.list_ticket_systems_by_guild("111")) >= 1)
+        _check(len(store.list_ticket_systems(sid)) >= 1)
+        tid = store.add_ticket(sid, "111", "555", row["key"], "support", "Support", "42", "Membre")
+        _check(store.find_open_ticket_for_user("111", "42")["id"] == tid)
+        store.update_ticket(tid, claimed_by="Staff#1")
+        _check(store.find_open_ticket_by_channel("555")["claimed_by"] == "Staff#1")
+        store.update_ticket(tid, status="closed", closed_at="2026-12-29 10:00:00")
+        _check(store.find_open_ticket_by_channel("555") is None)
+        _check(store.add_warning(sid, "111", "42", "Membre", "Auto-modération", "Mot interdit : test", source="automod") > 0)
+        _check(store.add_sanction(sid, "111", "42", "Membre", "warn", "Mot interdit : test", 0, "Auto-modération", source="automod") > 0)
+        _check(store.add_operation("bot", "Test", "cible", "success", {"a": 1}) > 0)
+        store.close()
+        _check(vps.current_fingerprint(ctx, bot) == fp1)
+        ctx.vault.set_secret(token_ref, "y" * 59)
+        _check(vps.current_fingerprint(ctx, bot) != fp1, "l'empreinte ne change pas avec le jeton")
+        ctx.vault.set_secret(token_ref, "x" * 59)
+        _check(vps.current_fingerprint(ctx, bot) == fp1)
+        gc = ctx.db.get_guild_config("111")
+        ctx.db.save_guild_config("111", sid, {"channels": {"regles": "2222"}, "roles": {"staff": "444"}}, json.loads(gc["config_json"]))
+        _check(vps.current_fingerprint(ctx, bot) != fp1, "l'empreinte ne change pas avec la configuration")
+        print("[5] bot autonome hors ligne (magasin + moteur) : OK")
+
+        # --- Analyse des états
+        _check(vps._parse_status("NX_STATE=active\nNX_ENABLED=enabled\n")["state"] == "running")
+        _check(vps._parse_status("NX_STATE=failed\n")["state"] == "error")
+        _check(vps._parse_status("NX_STATE=activating\n")["state"] == "starting")
+        _check(vps._parse_status("NX_STATE=inactive\n")["state"] == "stopped")
+        _check(vps._parse_status("NX_STATE=not_installed\n")["state"] == "not_installed")
+        _check(vps._parse_status("NX_PRIV=no\n")["state"] == "unknown")
+
+        # --- Transport SSH complet contre le faux VPS
+        server = MockVps()
+        try:
+            bad = vps.VpsConfig(host="127.0.0.1", port=server.port, user="root", auth="password", password="mauvais")
+            try:
+                vps.test_connection(bad)
+                raise AssertionError("mot de passe invalide accepté")
+            except vps.VpsError as exc:
+                _check("Authentification refusée" in str(exc), str(exc))
+            cfg = vps.VpsConfig(host="127.0.0.1", port=server.port, user="root", auth="password", password="secret-vps")
+            info = vps.test_connection(cfg)
+            _check(info["systemd"] and info["privileged"] and info["warnings"] == [], info)
+            _check("Connexion réussie" in info["summary"] and "Mock Linux 1.0" in info["summary"], info["summary"])
+            # VPS sans systemd / sans droits → avertissements
+            server.has_systemd = False
+            server.privileged = False
+            info2 = vps.test_connection(cfg)
+            _check(len(info2["warnings"]) >= 2 and any("systemd" in w for w in info2["warnings"])
+                   and any("root" in w for w in info2["warnings"]), info2["warnings"])
+            _check(info2["ok"] is False)
+            server.has_systemd = True
+            server.privileged = True
+            _check(vps.bot_status(cfg, bot_id)["state"] == "not_installed")
+            # Installation complète
+            prog: list[str] = []
+            res = vps.install_bot(ctx, bot_id, cfg, progress=prog.append)
+            _check(res["state"] == "running" and res["config_hash"] == vps.current_fingerprint(ctx, bot), res)
+            _check(prog and any("Python" in m for m in prog), prog)
+            _check(server.scripts and "systemctl restart" in server.scripts[0])
+            uploaded = server.files.get("/tmp/nxdisbuild.Mock1/config.json")
+            _check(uploaded and json.loads(uploaded)["token"] == "x" * 59, "config.json non envoyé ou jeton absent")
+            _check(any(k.endswith("/nx_discord/runtime.py") for k in server.files), "runtime.py non envoyé")
+            _check(server.tmp_removed, "dossier temporaire non supprimé")
+            print(f"[6] installation SSH simulée ({len(server.files)} fichiers envoyés, {len(prog)} étapes) : OK")
+
+            sts = vps.status_many(cfg, [bot_id, 99])
+            _check(sts[bot_id]["state"] == "running" and sts[99]["state"] == "not_installed", sts)
+            res = vps.bot_action(cfg, bot_id, "stop")
+            _check(res["state"] == "stopped", res)
+            res = vps.bot_action(cfg, bot_id, "start")
+            _check(res["state"] == "running", res)
+            logs = vps.fetch_logs(cfg, bot_id)
+            _check("ligne de journal 1" in logs and "ligne de journal 2" in logs, logs)
+            # Annulation pendant l'installation
+            try:
+                vps.install_bot(ctx, bot_id, cfg, is_cancelled=lambda: True)
+                raise AssertionError("annulation ignorée")
+            except vps.VpsError as exc:
+                _check("annulée" in str(exc), str(exc))
+            # Échec d'installation (discord.py)
+            server.install_ok = False
+            try:
+                vps.install_bot(ctx, bot_id, cfg)
+                raise AssertionError("échec d'installation non signalé")
+            except vps.VpsError as exc:
+                _check("discord.py" in str(exc), str(exc))
+            server.install_ok = True
+            # Désinstallation puis journal/action sur bot non installé
+            res = vps.bot_action(cfg, bot_id, "uninstall")
+            _check(res["state"] == "not_installed", res)
+            _check(vps.bot_status(cfg, bot_id)["state"] == "not_installed")
+            try:
+                vps.fetch_logs(cfg, bot_id)
+                raise AssertionError("journal d'un bot non installé accepté")
+            except vps.VpsError as exc:
+                _check("pas installé" in str(exc), str(exc))
+            try:
+                vps.bot_action(cfg, bot_id, "start")
+                raise AssertionError("démarrage d'un bot non installé accepté")
+            except vps.VpsError as exc:
+                _check("pas installé" in str(exc) or "échoué" in str(exc), str(exc))
+            server.state = "failed"
+            _check(vps.bot_status(cfg, bot_id)["state"] == "error")
+            server.state = "inactive"
+            _check(vps.bot_status(cfg, bot_id)["state"] == "stopped")
+            # Hôte injoignable / port fermé
+            closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed.bind(("127.0.0.1", 0))
+            dead_port = closed.getsockname()[1]
+            closed.close()
+            dead = vps.VpsConfig(host="127.0.0.1", port=dead_port, user="root", auth="password", password="x")
+            try:
+                vps.test_connection(dead)
+                raise AssertionError("port fermé accepté")
+            except vps.VpsError as exc:
+                _check("refusée" in str(exc).lower() or "joindre" in str(exc).lower() or "répond" in str(exc), str(exc))
+            print("[7] statut, start/stop, journal, échecs et désinstallation : OK")
+        finally:
+            server.close()
+        _check(ctx.vault.get_secret("vps_password") == "secret-vps")
+        ctx.db.delete_bot(bot_id)
+        print("VPS TEST OK")
+        return 0
+    finally:
+        try:
+            ctx.close()
+        except Exception:
+            pass
+        shutil.rmtree(TMP, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except AssertionError as exc:
+        print("VPS TEST ÉCHEC :", exc)
+        sys.exit(1)

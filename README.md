@@ -1,0 +1,145 @@
+# NX-DisBuild
+
+**Création et configuration de serveurs Discord par intelligence artificielle NVIDIA.**
+Application Windows de bureau (PySide6) : interface 100 % française, thème sombre premium, 12 pages, SQLite, coffre Windows.
+
+> NX-DisBuild ne demande **jamais** le jeton de votre compte Discord ni votre mot de passe.
+> Seuls des **jetons de bots** officiels (portail développeur Discord) sont utilisés, et uniquement via l'API officielle (discord.py).
+
+---
+
+## 1. Lancer l'application
+
+- **Exécutable** : `dist\NX-DisBuild.exe` (aucune installation Python nécessaire).
+- **Depuis les sources** :
+
+```bash
+.venv/Scripts/python.exe main.py
+```
+
+Vérification autonome (sans ouvrir de fenêtre) :
+
+```bash
+dist\NX-DisBuild.exe --self-test
+# ou
+.venv/Scripts/python.exe main.py --self-test
+```
+
+---
+
+## 2. Ce que fait NX-DisBuild
+
+| Page | Rôle |
+|------|------|
+| **Tableau de bord** | Vue d'ensemble : serveurs, santé du plan (erreurs, conflits), activité récente, démarrage rapide. |
+| **Studio IA** | Génère un plan complet de serveur (rôles, catégories, salons, permissions, messages, tickets, modération) avec NVIDIA NIM. Historique, exemples, amélioration d'un serveur existant, aperçu, création, remplacement, export JSON. |
+| **Éditeur de serveur** | Structure (catégories, salons texte/vocal, sujets, mode lent, limites, surcharges de permissions), rôles (couleur, ordre, permissions, presets), messages par salon (embed, Markdown, aperçu), bienvenue, modération automatique (mots interdits + sanctions), réponses automatiques, notes, aperçu façon Discord. Enregistrement automatique. |
+| **Permissions** | Gestionnaire visuel : rôles, permissions sensibles confirmées, **détection de conflits** avec correction en un clic, matrice d'accès par salon (autorisé / refusé / personnalisé / hérité, écriture) et ajustement des surcharges. |
+| **Tickets** | Systèmes de tickets (support, recrutement, candidature, signalement, administratif) : embed, bouton, rôles du staff, catégorie, questions, message d'accueil, aperçu, **publication du panneau** par le bot, retrait, historique des tickets. |
+| **Modèles** | 10 modèles prêts à l'emploi : Military RP, Police RP, Gendarmerie RP, SCP RP, Star Wars RP, Dark RP, Communauté gaming, Serveur communautaire, Serveur professionnel, Serveur support. Aperçu détaillé et création en un clic. |
+| **Graphismes** | Générateur de logos, icônes, bannières et illustrations : NVIDIA NIM (FLUX.1 schnell / dev, Stable Diffusion XL) ou générateur local (Pillow, hors connexion). Galerie, définition comme icône du serveur actif, export. |
+| **Déploiement** | Choix du bot et du serveur Discord cible, liste des serveurs du bot, vérification de l'accès et des permissions, options (messages, mise à jour, renommage, icône), **simulation** puis déploiement réel avec journal détaillé et rapport. |
+| **Bots Discord** | Ajout d'un bot par jeton (stocké dans le coffre Windows), vérification du jeton, lien d'invitation officiel, démarrage / arrêt du bot en ligne, serveurs du bot, journal. **Hébergement sur un VPS Linux** (SSH par mot de passe ou clé) : installation du bot en service systemd, mise à jour, arrêt / démarrage, journal du VPS, désinstallation. Le bot tourne alors même quand ce PC est éteint. |
+| **Sauvegardes** | Sauvegarde JSON de la structure (jamais les messages ni les membres), import / export de fichiers, restauration en nouveau serveur ou remplacement d'un plan, suppression. |
+| **Modération & journaux** | Journal d'activité filtrable et exportable (JSON/CSV), avertissements (révocation), sanctions, historique des tickets. |
+| **Paramètres & sécurité** | Clé API NVIDIA (coffre Windows, jamais réaffichée), URL, test de connexion, catalogue de modèles, paramètres de génération et d'images, options générales, état du coffre, données et à propos. |
+
+---
+
+## 3. Configuration de l'IA NVIDIA
+
+1. Créez une clé API sur [build.nvidia.com](https://build.nvidia.com/models) (`nvapi-…`).
+2. Dans NX-DisBuild : **Paramètres & sécurité → Intelligence artificielle**, collez la clé puis **Enregistrer la clé**.
+3. La clé est chiffrée dans le **Gestionnaire d'identification Windows** (repli DPAPI). Elle n'est jamais écrite dans SQLite, les sauvegardes ou les journaux, et n'est jamais réaffichée.
+4. Cliquez sur **Tester la connexion**, puis **Actualiser la liste** pour charger les modèles disponibles.
+
+Modèle de chat par défaut : `z-ai/glm-5.3-flash` (modifiable). API compatible OpenAI : `https://integrate.api.nvidia.com/v1`.
+Images : `https://ai.api.nvidia.com/v1/genai` (FLUX.1 schnell par défaut).
+
+---
+
+## 4. Configuration du bot Discord
+
+1. Sur [discord.com/developers/applications](https://discord.com/developers/applications) : **New Application** → **Bot** → **Reset Token**, copiez le jeton.
+2. Activez les **Privileged Gateway Intents** : *Server Members Intent* (bienvenue) et *Message Content Intent* (modération et réponses automatiques).
+3. Dans NX-DisBuild : **Bots Discord → Ajouter un bot**, collez le jeton. Le jeton est vérifié puis stocké dans le coffre Windows.
+4. Utilisez **Copier le lien d'invitation** (ou **Ouvrir dans le navigateur**) pour inviter le bot sur votre serveur avec les permissions requises (ou Administrateur).
+5. Créez d'abord le serveur Discord vous-même (NX-DisBuild ne crée pas de serveur à votre place), puis lancez la **Simulation** et le **Déploiement** depuis la page Déploiement.
+
+Le déploiement crée les rôles, catégories, salons, permissions, messages, embeds et panneaux de tickets manquants, met à jour l'existant et **ne supprime jamais** de rôle, salon ou message.
+
+### Héberger un bot sur un VPS (facultatif)
+
+Par défaut, le bot tourne sur ce PC. Vous pouvez aussi l'installer sur un VPS Linux (Debian, Ubuntu, Fedora…) pour qu'il reste en ligne quand ce PC est éteint.
+
+1. Dans **Bots Discord**, ouvrez la fiche du bot puis, dans **3. Exécution du bot**, choisissez **Sur un VPS** et cliquez sur **Configurer le VPS…**. Indiquez l'adresse IP (ou le nom de domaine), le port SSH (22 par défaut), l'utilisateur SSH et la connexion : **mot de passe** ou **clé privée SSH** (avec sa phrase secrète si elle en a une).
+2. Cliquez sur **Tester la connexion**. Le test affiche le système, la version de Python, la présence de systemd et l'espace disque libre. Il signale aussi ce qui manque : compte non root qui ne peut pas lancer `sudo` sans mot de passe, systemd absent, Python 3 absent (il est alors installé automatiquement).
+3. Cliquez sur **Enregistrer**, puis sur **Installer sur le VPS** sur la carte du bot.
+4. L'application envoie le bot et sa configuration sur le VPS : fichiers dans `/opt/nxdisbuild/bots/<id>`, environnement Python partagé `/opt/nxdisbuild/venv`, installation de `discord.py` et service systemd `nxdisbuild-bot-<id>.service` (redémarré automatiquement en cas d'erreur). Le jeton du bot est écrit dans `config.json` avec des droits restreints (`600`).
+5. La carte du bot indique ensuite l'état du service (« VPS actif », « VPS arrêté », « VPS erreur »…), actualisé toutes les 25 secondes, et propose **Mettre à jour sur le VPS** (quand la configuration du serveur ou le jeton a changé), **Arrêter / Démarrer**, **Journal du VPS** et **Désinstaller du VPS**.
+
+Le VPS doit être un Linux avec systemd et un accès Internet (pour installer `discord.py`). Si vous n'utilisez pas le compte `root`, ce compte doit pouvoir lancer `sudo` sans mot de passe. Les empreintes SSH des serveurs sont mémorisées dans `%LOCALAPPDATA%\NX-DisBuild\ssh\known_hosts`.
+
+---
+
+## 5. Coffre et sécurité
+
+- Secrets gérés : `nvidia_api_key`, `bot_token_<id>` (jetons de bots uniquement), `vps_password` (mot de passe SSH du VPS) et `vps_key_passphrase` (phrase secrète de la clé SSH) pour l'hébergement VPS. L'hôte, le port, l'utilisateur, le mode d'authentification et le chemin de la clé SSH sont des paramètres ordinaires (`vps_host`, `vps_port`, `vps_user`, `vps_auth`, `vps_key_path`).
+- Stockage : Gestionnaire d'identification Windows (keyring), repli DPAPI, dossier `%LOCALAPPDATA%\NX-DisBuild\vault`.
+- Journaux filtrés (`security/redact.py`) : les motifs de clés et jetons sont masqués.
+- Actions sensibles (suppression, remplacement de plan, déploiement réel, permissions critiques) : confirmation systématique (désactivable dans Paramètres → Général).
+
+---
+
+## 6. Données utilisateur
+
+Dossier : `%LOCALAPPDATA%\NX-DisBuild` (surcharge possible : variable `NXDISBUILD_DATA_DIR`).
+
+```
+nxdisbuild.db   base SQLite (serveurs, bots, sauvegardes, historiques…)
+backups/        fichiers de sauvegarde JSON
+images/         visuels générés
+exports/        exports
+logs/           journaux applicatifs (nxdisbuild.log)
+ssh/            empreintes SSH des VPS connus (known_hosts)
+vault/          repli DPAPI éventuel
+cache/          cache
+```
+
+---
+
+## 7. Structure du projet
+
+```
+main.py            point d'entrée (+ --self-test)
+core/              plan, permissions, contexte applicatif, paramètres, moteur Discord (alias nx_discord), hébergement VPS (vps.py)
+ai/                client NVIDIA NIM, client images, prompts, planificateur
+generators/        contenus (embeds), spécifications et générateur d'images local
+templates/         10 modèles (librairie + définitions)
+discord/           moteur Discord local (REST, déploiement, runtime bot, remote_runner.py = bot autonome pour VPS) — chargé sous l'alias nx_discord
+backups/           sauvegarde / restauration JSON
+database/          SQLite
+security/          coffre Windows, rédaction des secrets
+ui/                thème, icônes SVG, composants, widgets de plan, workers, fenêtre principale
+ui/pages/          12 pages de l'application
+assets/            logo, icônes d'interface, logo.ico
+tests/             tests de fumée (smoke_core.py) et test de l'hébergement VPS (vps_test.py)
+build_exe.py       construction de l'exécutable PyInstaller (y compris les sources du bot envoyées sur le VPS)
+tools/make_ico.py  génération de assets/logo.ico depuis assets/logo.svg
+```
+
+Le dossier local `discord/` porte le même nom que la bibliothèque `discord.py` : `core/engine.py` importe d'abord la vraie bibliothèque, puis charge le moteur local sous l'alias `nx_discord`. Dans l'exécutable, le moteur est embarqué sous `_nx_discord_pkg`.
+
+---
+
+## 8. Développement et tests
+
+```bash
+.venv/Scripts/python.exe -m pip install -r requirements.txt -r requirements-dev.txt
+.venv/Scripts/python.exe tests/smoke_core.py
+.venv/Scripts/python.exe tests/vps_test.py
+.venv/Scripts/python.exe main.py --self-test
+.venv/Scripts/python.exe -m compileall -q main.py core ai generators templates backups database security discord ui
+```
+
+Voir `INSTALLATION.md` pour la construction de l'exécutable et le détail de l'installation.

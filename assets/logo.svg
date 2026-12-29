@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1D2333"/>
+      <stop offset="0.55" stop-color="#10141C"/>
+      <stop offset="1" stop-color="#07090D"/>
+    </linearGradient>
+    <linearGradient id="acc" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#96A0FF"/>
+      <stop offset="1" stop-color="#5865F2"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5A66C9"/>
+      <stop offset="1" stop-color="#1E2433"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#bg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="none" stroke="url(#edge)" stroke-width="4"/>
+  <path d="M62 186V72l54 78V72" fill="none" stroke="url(#acc)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M140 84l58 84M198 84l-58 84" stroke="#F2F4F8" stroke-width="21" stroke-linecap="round"/>
+  <path d="M186 46l4.6 11.4L202 62l-11.4 4.6L186 78l-4.6-11.4L170 62l11.4-4.6L186 46z" fill="#8B96FF"/>
+  <circle cx="62" cy="200" r="7" fill="#3FB950"/>
+</svg>
