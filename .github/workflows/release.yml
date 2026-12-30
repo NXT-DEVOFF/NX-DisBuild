@@ -90,11 +90,15 @@ jobs:
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Version $tag déjà publiée : mise à jour des fichiers joints."
             gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { exit 1 }
             if (Test-Path $notesFile) {
               gh release edit $tag --notes-file $notesFile
+              if ($LASTEXITCODE -ne 0) { exit 1 }
             }
           } elseif (Test-Path $notesFile) {
             gh release create $tag @assets --title "NX-DisBuild $tag" --notes-file $notesFile --verify-tag @pre
+            if ($LASTEXITCODE -ne 0) { exit 1 }
           } else {
             gh release create $tag @assets --title "NX-DisBuild $tag" --generate-notes --verify-tag @pre
+            if ($LASTEXITCODE -ne 0) { exit 1 }
           }

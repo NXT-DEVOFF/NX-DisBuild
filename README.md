@@ -136,6 +136,7 @@ tests/             tests de fumée (smoke_core.py), test de l'hébergement VPS (
 build_exe.py       construction de l'exécutable PyInstaller (y compris les sources du bot envoyées sur le VPS)
 .github/workflows/ci.yml       intégration continue GitHub Actions (compilation, tests, autotest, exécutable)
 .github/workflows/release.yml  publication d'une version dans GitHub Releases (étiquette vX.Y.Z)
+.github/release-notes/         notes de version rédigées à la main (<étiquette>.md), utilisées par release.yml
 tools/make_ico.py  génération de assets/logo.ico depuis assets/logo.svg
 ```
 
