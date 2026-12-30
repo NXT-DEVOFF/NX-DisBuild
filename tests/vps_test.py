@@ -64,6 +64,9 @@ class MockVps:
         # Contenu simulé de status.json écrit par le bot sur le VPS (None = absent).
         self.status_payload: dict | None = None
         self.status_age = 2
+        # Bases state.db locales simulant celles des bots sur le VPS : bot_id → chemin du fichier SQLite.
+        self.activity_dbs: dict[int, str] = {}
+        self.activity_broken = False
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -192,6 +195,19 @@ class MockVps:
 
     def _dispatch(self, cmd, stdin):
         text = stdin.decode("utf-8", "replace")
+        if "NX_ACTIVITY_BEGIN" in cmd:
+            if self.activity_broken:
+                return 0, "NX_ACTIVITY_BEGIN\n{invalide\nNX_ACTIVITY_END\n"
+            import re
+            found = re.search(r"/bots/(\d+)/state\.db", cmd)
+            bid = int(found.group(1)) if found else 0
+            db_path = self.activity_dbs.get(bid) or os.path.join(TMP, f"absent_{bid}.db")
+            # Exécute réellement le script Python envoyé par le client sur la base SQLite simulée du VPS.
+            proc = subprocess.run([sys.executable, "-", db_path], input=stdin, capture_output=True)
+            if proc.returncode != 0:
+                return 1, "NX_ACTIVITY_BEGIN\nNX_ACTIVITY_END\n"
+            return 0, ("NX_ACTIVITY_BEGIN\n" + proc.stdout.decode("utf-8", "replace").strip()
+                       + "\nNX_ACTIVITY_END\n")
         if cmd.startswith("mktemp -d"):
             return 0, "/tmp/nxdisbuild.Mock1\n"
         if "&& cat > " in cmd:
@@ -339,7 +355,35 @@ def main() -> int:
                                 ("arrêt", vps._simple_action_script(bot_id, "stop"))):
                 p = subprocess.run([sh, "-n"], input=text.encode("utf-8"), capture_output=True)
                 _check(p.returncode == 0, f"syntaxe du script ({label}) invalide : " + p.stderr.decode("utf-8", "replace"))
-        print(f"[4] bundle ({len(bundle)} fichiers) et script d'installation : OK")
+        # Empreinte du code du bot envoyé sur le VPS (détection des mises à jour du moteur)
+        code_fp = vps.code_fingerprint()
+        _check(isinstance(code_fp, str) and len(code_fp) == 64, code_fp)
+        _check(vps.code_fingerprint() == code_fp, "empreinte du code instable")
+        _check(not vps.code_update_available(None))
+        _check(not vps.code_update_available({"config_json": "{}"}), "mise à jour proposée pour un bot jamais installé")
+        legacy = {"config_json": json.dumps({"host": "vps", "vps_installed_at": "2026-12-29T10:00:00"})}
+        _check(vps.code_update_available(legacy), "bot installé sans empreinte du code non signalé")
+        same = {"config_json": json.dumps({"host": "vps", "vps_installed_at": "2026-12-29T10:00:00", "vps_code_hash": code_fp})}
+        _check(not vps.code_update_available(same), "mise à jour proposée alors que le code est à jour")
+        older = {"config_json": json.dumps({"host": "vps", "vps_installed_at": "2026-12-29T10:00:00", "vps_code_hash": "0" * 64})}
+        _check(vps.code_update_available(older), "code plus ancien non signalé")
+        from pathlib import Path
+        orig_source_files = vps.source_files
+        copies: dict[str, Path] = {}
+        for name, src_path in orig_source_files().items():
+            dst = Path(TMP) / "code_fp" / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src_path, dst)
+            copies[name] = dst
+        try:
+            vps.source_files = lambda: dict(copies)
+            _check(vps.code_fingerprint() == code_fp, "l'empreinte du code dépend du chemin des fichiers")
+            with open(copies["run_bot.py"], "ab") as fh:
+                fh.write(b"\n# modification de test\n")
+            _check(vps.code_fingerprint() != code_fp, "l'empreinte du code ne change pas quand un fichier change")
+        finally:
+            vps.source_files = orig_source_files
+        print(f"[4] bundle ({len(bundle)} fichiers), script d'installation et empreinte du code : OK")
 
         # --- Bot autonome hors ligne : magasin local + configuration lue par le moteur runtime
         app_dir = os.path.join(TMP, "bot_app")
@@ -505,7 +549,8 @@ def main() -> int:
             # Installation complète
             prog: list[str] = []
             res = vps.install_bot(ctx, bot_id, cfg, progress=prog.append)
-            _check(res["state"] == "running" and res["config_hash"] == vps.current_fingerprint(ctx, bot), res)
+            _check(res["state"] == "running" and res["config_hash"] == vps.current_fingerprint(ctx, bot)
+                   and res["code_hash"] == code_fp, res)
             _check(prog and any("Python" in m for m in prog), prog)
             _check(server.scripts and "systemctl restart" in server.scripts[0])
             uploaded = server.files.get("/tmp/nxdisbuild.Mock1/config.json")
@@ -513,6 +558,124 @@ def main() -> int:
             _check(any(k.endswith("/nx_discord/runtime.py") for k in server.files), "runtime.py non envoyé")
             _check(server.tmp_removed, "dossier temporaire non supprimé")
             print(f"[6] installation SSH simulée ({len(server.files)} fichiers envoyés, {len(prog)} étapes) : OK")
+
+            # Mise à jour groupée sur le VPS (worker) : un bot en échec ne bloque pas les autres
+            from ui.workers import vps_update_all_task
+            prog2: list[str] = []
+            upd = vps_update_all_task(ctx, [999, bot_id], cfg, progress=prog2.append)
+            _check(bot_id in upd["results"] and upd["results"][bot_id]["state"] == "running"
+                   and upd["results"][bot_id]["code_hash"] == code_fp, upd)
+            _check(999 in upd["errors"] and "introuvable" in upd["errors"][999], upd)
+            _check(any("Mise à jour 2/2" in m for m in prog2), prog2)
+            cancelled = vps_update_all_task(ctx, [bot_id], cfg, is_cancelled=lambda: True)
+            _check(not cancelled["results"] and "annulée" in cancelled["errors"].get(bot_id, ""), cancelled)
+            print("[6 bis] mise à jour groupée des bots sur le VPS (worker) : OK")
+
+            # --- Synchronisation de l'activité (tickets, avertissements, sanctions) lue dans le state.db du VPS
+            local_state = os.path.join(app_dir, "state.db")
+            server.activity_dbs[bot_id] = local_state
+            _check(vps.hosted_bot_ids(ctx) == [], "bot jamais installé inclus dans la synchronisation")
+            # Métadonnées écrites par la page Bots Discord après une installation réussie
+            vps.update_bot_meta(ctx.db, bot_id, vps_installed_at="2026-12-29T10:00:00", vps_code_hash=code_fp)
+            _check(vps.hosted_bot_ids(ctx) == [bot_id], "bot hébergé non détecté")
+            res_sync = vps.sync_activity(ctx, cfg)
+            _check(res_sync["bots"] == 1 and not res_sync["errors"], res_sync)
+            _check(res_sync["tickets"] == {"added": 1, "updated": 0}, res_sync)
+            _check(res_sync["warnings"] == {"added": 1, "updated": 0}
+                   and res_sync["sanctions"] == {"added": 1, "updated": 0}, res_sync)
+            tickets = {t["remote_id"]: t for t in ctx.db.list_tickets() if t.get("source_bot_id") == bot_id}
+            _check(tickets.get(tid) and tickets[tid]["status"] == "closed"
+                   and tickets[tid]["claimed_by"] == "Staff#1", tickets)
+            _check(tickets[tid]["server_id"] == sid and tickets[tid]["guild_id"] == "111", tickets[tid])
+            warnings = [w for w in ctx.db.list_warnings() if w.get("source_bot_id") == bot_id]
+            sanctions = [s for s in ctx.db.list_sanctions() if s.get("source_bot_id") == bot_id]
+            _check(len(warnings) == 1 and warnings[0]["active"] == 1 and warnings[0]["server_id"] == sid, warnings)
+            _check(len(sanctions) == 1 and sanctions[0]["server_id"] == sid and sanctions[0]["type"] == "warn", sanctions)
+            _check(vps.activity_origin_label(ctx, tickets[tid]) == "VPS · Bot VPS test",
+                   vps.activity_origin_label(ctx, tickets[tid]))
+            local_warn_id = ctx.db.add_warning(sid, "111", "50", "Local", "Moi", "Test local")
+            local_warn = next(w for w in ctx.db.list_warnings() if w["id"] == local_warn_id)
+            _check(vps.activity_origin_label(ctx, local_warn) == "Ce PC", vps.activity_origin_label(ctx, local_warn))
+            # Deuxième passage : aucun doublon
+            res_sync2 = vps.sync_activity(ctx, cfg, [bot_id])
+            _check(res_sync2["tickets"] == {"added": 0, "updated": 0}
+                   and res_sync2["warnings"] == {"added": 0, "updated": 0}
+                   and res_sync2["sanctions"] == {"added": 0, "updated": 0}, res_sync2)
+            # Nouvelles lignes et mise à jour côté VPS
+            store2 = mod.RemoteStore(rc, state_path=local_state)
+            t2 = store2.add_ticket(None, "111", "556", "support", "support", "Via guilde", "43", "Membre 2")
+            store2.update_ticket(tid, claimed_by="Staff#2")
+            w2 = store2.add_warning(None, "111", "43", "Membre 2", "Auto-modération", "Spam", source="automod")
+            s2 = store2.add_sanction(None, "111", "43", "Membre 2", "ban", "Spam", 0, "Auto-modération", source="automod")
+            store2.close()
+            res_sync3 = vps.sync_activity(ctx, cfg, [bot_id])
+            _check(res_sync3["tickets"] == {"added": 1, "updated": 1}, res_sync3)
+            _check(res_sync3["warnings"]["added"] == 1 and res_sync3["sanctions"]["added"] == 1, res_sync3)
+            _check(ctx.db.get_ticket(tickets[tid]["id"])["claimed_by"] == "Staff#2", "ticket non mis à jour")
+            by_remote = {t["remote_id"]: t for t in ctx.db.list_tickets() if t.get("source_bot_id") == bot_id}
+            _check(by_remote[t2]["server_id"] == sid, "serveur non résolu par la guilde")
+            synced_w2 = next(w for w in ctx.db.list_warnings() if w.get("source_bot_id") == bot_id and w.get("remote_id") == w2)
+            synced_s2 = next(s for s in ctx.db.list_sanctions() if s.get("source_bot_id") == bot_id and s.get("remote_id") == s2)
+            _check(synced_w2["server_id"] == sid and synced_s2["server_id"] == sid, (synced_w2, synced_s2))
+            # Révocation locale conservée après synchronisation
+            ctx.db.revoke_warning(warnings[0]["id"])
+            res_sync4 = vps.sync_activity(ctx, cfg, [bot_id])
+            revoked = next(w for w in ctx.db.list_warnings() if w["id"] == warnings[0]["id"])
+            _check(not revoked["active"] and revoked["revoked_at"], revoked)
+            _check(res_sync4["warnings"]["updated"] == 0, res_sync4)
+            # Bot illisible : erreur isolée, les autres données restent intactes
+            server.activity_broken = True
+            res_sync5 = vps.sync_activity(ctx, cfg, [bot_id])
+            server.activity_broken = False
+            _check(res_sync5["bots"] == 0 and bot_id in res_sync5["errors"], res_sync5)
+            # Migration d'une ancienne base locale (sans source_bot_id/remote_id) puis import
+            import sqlite3
+            from database.db import Database
+            old_db = os.path.join(TMP, "old_schema.db")
+            old_con = sqlite3.connect(old_db)
+            old_con.executescript(
+                "CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, guild_id TEXT, "
+                "channel_id TEXT, panel_key TEXT, type TEXT, subject TEXT, opener_id TEXT, opener_name TEXT, status TEXT, "
+                "claimed_by TEXT, created_at TEXT NOT NULL, closed_at TEXT, closed_by TEXT, notes TEXT);"
+                "CREATE TABLE warnings (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, guild_id TEXT, "
+                "member_id TEXT, member_name TEXT, moderator TEXT, reason TEXT, source TEXT, active INTEGER, "
+                "created_at TEXT NOT NULL, revoked_at TEXT);"
+                "CREATE TABLE sanctions (id INTEGER PRIMARY KEY AUTOINCREMENT, server_id INTEGER, guild_id TEXT, "
+                "member_id TEXT, member_name TEXT, type TEXT, reason TEXT, duration_minutes INTEGER, moderator TEXT, "
+                "source TEXT, status TEXT, created_at TEXT NOT NULL);"
+            )
+            old_con.commit()
+            old_con.close()
+            mig = Database(old_db)
+            try:
+                sid_old = mig.create_server("Ancien serveur", "{}", guild_id="111")
+                cols = {r["name"] for r in mig.query("PRAGMA table_info(tickets)")}
+                _check({"source_bot_id", "remote_id"} <= cols, cols)
+                res_mig = mig.apply_vps_activity(1, {"tickets": [
+                    {"id": 5, "server_id": None, "guild_id": "111", "type": "support", "subject": "Ancienne base",
+                     "status": "open", "claimed_by": None, "closed_at": None, "closed_by": None, "notes": None,
+                     "created_at": "2026-12-29 10:00:00"}], "warnings": [], "sanctions": []})
+                _check(res_mig["tickets"] == {"added": 1, "updated": 0}, res_mig)
+                row_mig = mig.list_tickets()[0]
+                _check(row_mig["remote_id"] == 5 and row_mig["source_bot_id"] == 1
+                       and row_mig["server_id"] == sid_old, row_mig)
+            finally:
+                mig.close()
+            # Worker et VPS injoignable
+            from ui.workers import vps_sync_task
+            res_worker = vps_sync_task(ctx, cfg)
+            _check(res_worker["bots"] == 1 and not res_worker["errors"], res_worker)
+            closed2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            closed2.bind(("127.0.0.1", 0))
+            dead_port2 = closed2.getsockname()[1]
+            closed2.close()
+            dead_cfg = vps.VpsConfig(host="127.0.0.1", port=dead_port2, user="root", auth="password", password="x")
+            try:
+                vps.sync_activity(ctx, dead_cfg, [bot_id])
+                raise AssertionError("VPS injoignable accepté")
+            except vps.VpsError:
+                pass
+            print("[8] synchronisation de l'activité VPS (tickets, avertissements, sanctions, origine) : OK")
 
             sts = vps.status_many(cfg, [bot_id, 99])
             _check(sts[bot_id]["state"] == "running" and sts[99]["state"] == "not_installed", sts)

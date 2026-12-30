@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView, QAbstractItemView,
 )
 
+from core import vps as vps_core
 from core.permissions import EVERYONE
 from core.plan import (
     TICKET_TYPE_EMOJI, TICKET_TYPE_LABELS, TICKET_TYPES, clone_plan, default_ticket_system, find_role,
@@ -46,6 +47,10 @@ class TicketsPage(QWidget):
         root.setContentsMargins(22, 16, 22, 16)
         root.setSpacing(12)
         self.header = PageHeader("Tickets", "Créez des systèmes de tickets, prévisualisez les panneaux et publiez-les sur Discord avec votre bot.")
+        self.sync_btn = btn("Synchroniser le VPS", "server",
+                            tooltip="Lire les tickets, avertissements et sanctions enregistrés par les bots hébergés sur le VPS",
+                            on_click=lambda: self.main.sync_vps_activity(manual=True))
+        self.header.add_action(self.sync_btn)
         self.save_btn = btn("Enregistrer", "save", "primary", on_click=self._save)
         self.header.add_action(self.save_btn)
         self.dirty_pill = Pill("Enregistré", "muted", "check")
@@ -355,8 +360,8 @@ class TicketsPage(QWidget):
         if not tickets:
             card.add(small("Aucun ticket pour l'instant. Les tickets ouverts via un panneau publié par votre bot apparaîtront ici."))
             return card
-        table = QTableWidget(len(tickets), 5)
-        table.setHorizontalHeaderLabels(["Date", "Type", "Sujet", "Ouvreur", "Statut"])
+        table = QTableWidget(len(tickets), 6)
+        table.setHorizontalHeaderLabels(["Date", "Type", "Sujet", "Ouvreur", "Statut", "Origine"])
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -368,6 +373,11 @@ class TicketsPage(QWidget):
         table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        try:
+            bots = {int(b["id"]): b for b in self.ctx.db.list_bots()}
+        except Exception:
+            bots = {}
         for i, t in enumerate(tickets[:60]):
             table.setItem(i, 0, QTableWidgetItem(human_datetime(t.get("created_at"))))
             table.setItem(i, 1, QTableWidgetItem(f"{TICKET_TYPE_EMOJI.get(t.get('type', 'support'), '🎫')} {TICKET_TYPE_LABELS.get(t.get('type', 'support'), t.get('type', ''))}"))
@@ -376,6 +386,9 @@ class TicketsPage(QWidget):
             status = QTableWidgetItem("Ouvert" if t.get("status") == "open" else "Fermé")
             status.setForeground(__import__("PySide6.QtGui", fromlist=["QColor"]).QColor("#74E08E" if t.get("status") == "open" else COLORS["text3"]))
             table.setItem(i, 4, status)
+            origin = QTableWidgetItem(vps_core.activity_origin_label(self.ctx, t, bots))
+            origin.setForeground(__import__("PySide6.QtGui", fromlist=["QColor"]).QColor(COLORS["accent"] if t.get("source_bot_id") else COLORS["text3"]))
+            table.setItem(i, 5, origin)
         table.setFixedHeight(min(60, len(tickets)) * 34 + 44)
         card.add(table)
         return card
@@ -701,6 +714,10 @@ class TicketsPage(QWidget):
                 self.main.toast("Serveur changé : modifications non enregistrées ignorées.", "warning")
             self._load_server()
             self._build_body()
+        try:
+            self.main.sync_vps_activity()  # synchronisation automatique (limitée à une toutes les 15 s)
+        except Exception:
+            pass
 
     def on_topic(self, topic: str) -> None:
         if self.dirty:
@@ -712,6 +729,7 @@ class TicketsPage(QWidget):
             new_id = srv["id"] if srv else None
             if topic == "tickets" and new_id == self.server_id and self.plan is not None:
                 self._refresh_list()
+                self._build_detail()  # l'historique « Tickets du serveur » affiche les tickets synchronisés
                 return
             if new_id != self.server_id or topic == "active_server":
                 self._load_server()

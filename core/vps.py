@@ -281,6 +281,50 @@ def source_files() -> dict[str, Path]:
     return files
 
 
+_CODE_FINGERPRINT_CACHE: dict[str, Any] = {"signature": None, "fingerprint": ""}
+
+
+def code_fingerprint() -> str:
+    """Empreinte SHA-256 du code du bot envoyé sur le VPS (sans la configuration ni le jeton).
+
+    Le résultat est mis en cache tant que la liste, la taille et la date de modification des fichiers
+    du moteur ne changent pas (le calcul n'est pas refait à chaque rafraîchissement de l'interface).
+    """
+    files = source_files()
+    signature_parts: list[tuple[str, str, int, int]] = []
+    for name in sorted(files):
+        path = files[name]
+        try:
+            st = path.stat()
+            signature_parts.append((name, str(path), int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            signature_parts.append((name, str(path), -1, -1))
+    signature = tuple(signature_parts)
+    if _CODE_FINGERPRINT_CACHE.get("signature") == signature and _CODE_FINGERPRINT_CACHE.get("fingerprint"):
+        return str(_CODE_FINGERPRINT_CACHE["fingerprint"])
+    digest = hashlib.sha256()
+    for name in sorted(files):
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(files[name].read_bytes())
+        digest.update(b"\0")
+    value = digest.hexdigest()
+    _CODE_FINGERPRINT_CACHE.update({"signature": signature, "fingerprint": value})
+    return value
+
+
+def code_update_available(bot: dict[str, Any] | None, current: str | None = None) -> bool:
+    """Vrai quand le code du bot installé sur le VPS ne correspond plus à cette version de NX-DisBuild.
+
+    - Bot jamais installé (aucune trace d'installation) : pas de mise à jour.
+    - Bot installé par une version antérieure (empreinte du code absente) : mise à jour disponible.
+    """
+    meta = bot_meta(bot)
+    if not meta.get("vps_installed_at") and not meta.get("vps_code_hash"):
+        return False
+    return str(meta.get("vps_code_hash") or "") != (current or code_fingerprint())
+
+
 def build_bundle(ctx: Any, bot: dict[str, Any], token: str | None = None,
                  remote_cfg: dict[str, Any] | None = None) -> dict[str, bytes]:
     """Contenu complet du bot pour le VPS : {chemin relatif: contenu}."""
@@ -1015,6 +1059,7 @@ def install_bot(ctx: Any, bot_id: int, cfg: VpsConfig, progress: Callable[[str],
     token = remote_token(ctx, bot)
     remote_cfg = build_remote_config(ctx, bot)
     fingerprint = config_fingerprint(remote_cfg, token=token)
+    code_hash = code_fingerprint()
     bundle = build_bundle(ctx, bot, token=token, remote_cfg=remote_cfg)
     check_cancel()
     steps: list[str] = []
@@ -1057,5 +1102,156 @@ def install_bot(ctx: Any, bot_id: int, cfg: VpsConfig, progress: Callable[[str],
         "enabled": status.get("enabled") or "",
         "discord": status.get("discord") or {},
         "config_hash": fingerprint,
+        "code_hash": code_hash,
         "steps": steps,
     }
+
+
+# ---------------------------------------------------------------------------
+# Activité des bots hébergés sur le VPS : tickets, avertissements, sanctions
+# ---------------------------------------------------------------------------
+_ACTIVITY_BEGIN = "NX_ACTIVITY_BEGIN"
+_ACTIVITY_END = "NX_ACTIVITY_END"
+_ACTIVITY_LIMIT = 2000
+
+# Script Python exécuté sur le VPS (entrée standard) : lit state.db en lecture seule et l'écrit en JSON.
+_ACTIVITY_PY = r'''import json, os, sqlite3, sys
+path = sys.argv[1]
+out = {"tickets": [], "warnings": [], "sanctions": []}
+if os.path.isfile(path):
+    try:
+        con = sqlite3.connect("file:" + path + "?mode=ro", uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        for key in ("tickets", "warnings", "sanctions"):
+            try:
+                rows = con.execute("SELECT * FROM " + key + " ORDER BY id DESC LIMIT @LIMIT@").fetchall()
+            except sqlite3.Error:
+                rows = []
+            out[key] = [dict(r) for r in rows]
+        con.close()
+    except sqlite3.Error as exc:
+        sys.stderr.write(str(exc))
+        sys.exit(1)
+print(json.dumps(out, ensure_ascii=False))
+'''.replace("@LIMIT@", str(_ACTIVITY_LIMIT))
+
+
+def _activity_command(bot_id: int) -> str:
+    path = posixpath.join(bot_dir(bot_id), "state.db")
+    return (
+        f"echo {_ACTIVITY_BEGIN}\n"
+        f"PY={_sq(REMOTE_BASE + '/venv/bin/python')}\n"
+        '[ -x "$PY" ] || PY=python3\n'
+        f'"$PY" - {_sq(path)}\n'
+        f"echo {_ACTIVITY_END}\n"
+    )
+
+
+def _extract_activity(out: str) -> dict[str, Any] | None:
+    """Extrait le JSON d'activité (tickets, avertissements, sanctions) entre les marqueurs de sortie."""
+    lines = (out or "").splitlines()
+    begin: int | None = None
+    end: int | None = None
+    for idx, line in enumerate(lines):
+        text = line.strip()
+        if text == _ACTIVITY_BEGIN and begin is None:
+            begin = idx
+        elif text == _ACTIVITY_END and begin is not None:
+            end = idx
+            break
+    if begin is None or end is None:
+        return None
+    raw = "\n".join(lines[begin + 1:end]).strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    result: dict[str, Any] = {}
+    for key in ("tickets", "warnings", "sanctions"):
+        value = payload.get(key)
+        result[key] = value if isinstance(value, list) else []
+    return result
+
+
+def _activity_with(remote: RemoteSession, bot_id: int) -> dict[str, Any]:
+    res = remote.run(_activity_command(bot_id), stdin_bytes=_ACTIVITY_PY.encode("utf-8"), timeout=60)
+    data = _extract_activity(res.out)
+    if data is None:
+        detail = (res.err or res.out).strip()
+        raise VpsError(f"Lecture de l'activité du bot {bot_id} sur le VPS impossible.", detail[-400:])
+    return data
+
+
+def hosted_bot_ids(ctx: Any) -> list[int]:
+    """Identifiants des bots installés sur le VPS (hébergement VPS et trace d'installation)."""
+    ids: list[int] = []
+    for bot in ctx.db.list_bots():
+        meta = bot_meta(bot)
+        if meta.get("host") != "vps":
+            continue
+        if meta.get("vps_installed_at") or meta.get("vps_config_hash") or meta.get("vps_code_hash"):
+            ids.append(int(bot["id"]))
+    return ids
+
+
+def activity_origin_label(ctx: Any, row: dict[str, Any], bots: dict[int, Any] | None = None) -> str:
+    """Origine affichée pour une ligne d'activité : « VPS · <nom du bot> » ou « Ce PC ».
+
+    `bots` (bot_id → ligne bots) évite une requête SQL par cellule quand il est fourni.
+    """
+    try:
+        bid = int(row.get("source_bot_id") or 0)
+    except (TypeError, ValueError):
+        bid = 0
+    if bid <= 0:
+        return "Ce PC"
+    bot = bots.get(bid) if bots is not None else ctx.db.get_bot(bid)
+    name = str((bot or {}).get("name") or "").strip()
+    return f"VPS · {name}" if name else f"VPS · bot #{bid}"
+
+
+def sync_activity(ctx: Any, cfg: VpsConfig, bot_ids: list[int] | None = None) -> dict[str, Any]:
+    """Synchronise dans la base locale les tickets, avertissements et sanctions des bots hébergés sur le VPS.
+
+    Une seule connexion SSH est ouverte pour tous les bots. Un bot illisible n'empêche pas les autres ;
+    son erreur est placée dans `errors[bot_id]`. Retourne les compteurs d'ajouts et de mises à jour.
+    """
+    require_config(cfg)
+    ids = [int(b) for b in (bot_ids if bot_ids is not None else hosted_bot_ids(ctx))]
+    result: dict[str, Any] = {
+        "bots": 0,
+        "tickets": {"added": 0, "updated": 0},
+        "warnings": {"added": 0, "updated": 0},
+        "sanctions": {"added": 0, "updated": 0},
+        "errors": {},
+    }
+    if not ids:
+        return result
+    with RemoteSession(cfg) as remote:
+        for bid in ids:
+            try:
+                activity = _activity_with(remote, bid)
+            except VpsError as exc:
+                result["errors"][bid] = exc.details or exc.message
+                continue
+            counts = ctx.db.apply_vps_activity(bid, activity)
+            for key in ("tickets", "warnings", "sanctions"):
+                result[key]["added"] += int(counts[key]["added"])
+                result[key]["updated"] += int(counts[key]["updated"])
+            result["bots"] += 1
+    added = sum(result[k]["added"] for k in ("tickets", "warnings", "sanctions"))
+    updated = sum(result[k]["updated"] for k in ("tickets", "warnings", "sanctions"))
+    result["added"] = added
+    result["updated"] = updated
+    result["changed"] = [k for k in ("tickets", "warnings", "sanctions") if result[k]["added"] or result[k]["updated"]]
+    # Le journal n'est écrit que lorsqu'une donnée change (pas d'entrée répétée chaque minute en cas d'échec).
+    if added or updated:
+        ctx.log("bot", "Activité VPS synchronisée", f"{result['bots']} bot(s) interrogé(s)",
+                "warning" if result["errors"] else "success",
+                {"tickets": result["tickets"], "avertissements": result["warnings"], "sanctions": result["sanctions"],
+                 "echecs": len(result["errors"])})
+    return result

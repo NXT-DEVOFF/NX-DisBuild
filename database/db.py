@@ -94,7 +94,9 @@ CREATE TABLE IF NOT EXISTS tickets (
     created_at TEXT NOT NULL,
     closed_at TEXT,
     closed_by TEXT,
-    notes TEXT
+    notes TEXT,
+    source_bot_id INTEGER,
+    remote_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS warnings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -107,7 +109,9 @@ CREATE TABLE IF NOT EXISTS warnings (
     source TEXT DEFAULT 'manuel',
     active INTEGER DEFAULT 1,
     created_at TEXT NOT NULL,
-    revoked_at TEXT
+    revoked_at TEXT,
+    source_bot_id INTEGER,
+    remote_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS sanctions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,7 +125,9 @@ CREATE TABLE IF NOT EXISTS sanctions (
     moderator TEXT DEFAULT 'Manuel',
     source TEXT DEFAULT 'manuel',
     status TEXT DEFAULT 'Appliquée',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    source_bot_id INTEGER,
+    remote_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS images (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,6 +182,20 @@ CREATE INDEX IF NOT EXISTS idx_tickets_guild ON tickets(guild_id);
 """
 
 
+def _activity_int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _activity_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value)
+    return text if text.strip() != "" else None
+
+
 class Database:
     """Accès SQLite centralisé. Toutes les méthodes sont sûres entre threads."""
 
@@ -190,8 +210,21 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
+            self._migrate_activity_columns()
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._conn.commit()
+
+    def _migrate_activity_columns(self) -> None:
+        """Ajoute les colonnes d'origine VPS (source_bot_id, remote_id) aux bases existantes."""
+        for table in ("tickets", "warnings", "sanctions"):
+            cols = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if "source_bot_id" not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN source_bot_id INTEGER")
+            if "remote_id" not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN remote_id INTEGER")
+            self._conn.execute(
+                f"CREATE UNIQUE INDEX IF NOT EXISTS idx_{table}_remote ON {table}(source_bot_id, remote_id)"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -488,6 +521,182 @@ class Database:
 
     def list_sanctions(self, limit: int = 300) -> list[dict[str, Any]]:
         return self.query("SELECT * FROM sanctions ORDER BY id DESC LIMIT ?", (limit,))
+
+    # ------------------------------------------------ activité des bots VPS
+    def _resolve_activity_server(self, raw_server_id: Any, guild_id: Any,
+                                 cache: dict[tuple[str, str], int | None] | None = None) -> int | None:
+        """Serveur local correspondant à une ligne distante : par identifiant, sinon par guilde."""
+        key = (str(raw_server_id), str(guild_id))
+        if cache is not None and key in cache:
+            return cache[key]
+        resolved: int | None = None
+        sid = _activity_int(raw_server_id)
+        if sid is not None and self.get_server(sid) is not None:
+            resolved = sid
+        else:
+            gid = _activity_text(guild_id)
+            if gid:
+                srv = self.query_one("SELECT id FROM servers WHERE guild_id=?", (gid,))
+                if srv is not None:
+                    resolved = int(srv["id"])
+                else:
+                    gc = self.query_one("SELECT server_id FROM guild_configs WHERE guild_id=?", (gid,))
+                    if gc is not None:
+                        sid2 = _activity_int(gc.get("server_id"))
+                        if sid2 is not None and self.get_server(sid2) is not None:
+                            resolved = sid2
+        if cache is not None:
+            cache[key] = resolved
+        return resolved
+
+    def apply_vps_activity(self, bot_id: int | str, activity: dict[str, Any]) -> dict[str, dict[str, int]]:
+        """Importe les tickets, avertissements et sanctions enregistrés par un bot hébergé sur le VPS.
+
+        L'import est idempotent : chaque ligne distante est reliée à son bot et à son identifiant distant
+        (`source_bot_id`, `remote_id`) ; une ligne déjà connue est mise à jour sans doublon.
+        Une révocation locale d'avertissement n'est jamais annulée par une synchronisation.
+        """
+        counts: dict[str, dict[str, int]] = {
+            "tickets": {"added": 0, "updated": 0},
+            "warnings": {"added": 0, "updated": 0},
+            "sanctions": {"added": 0, "updated": 0},
+        }
+        bid = _activity_int(bot_id)
+        if bid is None or not isinstance(activity, dict):
+            return counts
+        server_cache: dict[tuple[str, str], int | None] = {}
+        with self._lock:
+            try:
+                for key, handler in (("tickets", self._apply_remote_ticket),
+                                     ("warnings", self._apply_remote_warning),
+                                     ("sanctions", self._apply_remote_sanction)):
+                    rows = activity.get(key)
+                    if not isinstance(rows, list):
+                        continue
+                    for item in rows:
+                        if isinstance(item, dict):
+                            handler(bid, item, counts[key], server_cache)
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        return counts
+
+    def _apply_remote_ticket(self, bot_id: int, item: dict[str, Any], counter: dict[str, int],
+                             server_cache: dict[tuple[str, str], int | None]) -> None:
+        remote_id = _activity_int(item.get("id"))
+        if remote_id is None:
+            return
+        fields = {
+            "server_id": self._resolve_activity_server(item.get("server_id"), item.get("guild_id"), server_cache),
+            "guild_id": _activity_text(item.get("guild_id")),
+            "channel_id": _activity_text(item.get("channel_id")),
+            "panel_key": _activity_text(item.get("panel_key")),
+            "type": str(item.get("type") or "support"),
+            "subject": str(item.get("subject") or ""),
+            "opener_id": _activity_text(item.get("opener_id")),
+            "opener_name": str(item.get("opener_name") or ""),
+            "status": str(item.get("status") or "open"),
+            "claimed_by": _activity_text(item.get("claimed_by")),
+            "closed_at": _activity_text(item.get("closed_at")),
+            "closed_by": _activity_text(item.get("closed_by")),
+            "notes": str(item.get("notes") or ""),
+        }
+        cols = list(fields)
+        existing = self._conn.execute(
+            "SELECT * FROM tickets WHERE source_bot_id=? AND remote_id=?", (bot_id, remote_id)
+        ).fetchone()
+        if existing is None:
+            created_at = str(item.get("created_at") or "") or now_iso()
+            self._conn.execute(
+                "INSERT INTO tickets(server_id, guild_id, channel_id, panel_key, type, subject, opener_id, opener_name, "
+                "status, claimed_by, closed_at, closed_by, notes, created_at, source_bot_id, remote_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                tuple(fields[c] for c in cols) + (created_at, bot_id, remote_id),
+            )
+            counter["added"] += 1
+        elif any(existing[c] != fields[c] for c in cols):
+            self._conn.execute(
+                f"UPDATE tickets SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
+                tuple(fields[c] for c in cols) + (existing["id"],),
+            )
+            counter["updated"] += 1
+
+    def _apply_remote_warning(self, bot_id: int, item: dict[str, Any], counter: dict[str, int],
+                              server_cache: dict[tuple[str, str], int | None]) -> None:
+        remote_id = _activity_int(item.get("id"))
+        if remote_id is None:
+            return
+        fields = {
+            "server_id": self._resolve_activity_server(item.get("server_id"), item.get("guild_id"), server_cache),
+            "guild_id": _activity_text(item.get("guild_id")),
+            "member_id": _activity_text(item.get("member_id")),
+            "member_name": str(item.get("member_name") or ""),
+            "moderator": str(item.get("moderator") or "Système"),
+            "reason": str(item.get("reason") or ""),
+            "source": str(item.get("source") or "manuel"),
+            "active": 1 if _activity_int(item.get("active")) else 0,
+            "revoked_at": _activity_text(item.get("revoked_at")),
+        }
+        cols = list(fields)
+        existing = self._conn.execute(
+            "SELECT * FROM warnings WHERE source_bot_id=? AND remote_id=?", (bot_id, remote_id)
+        ).fetchone()
+        if existing is None:
+            created_at = str(item.get("created_at") or "") or now_iso()
+            self._conn.execute(
+                "INSERT INTO warnings(server_id, guild_id, member_id, member_name, moderator, reason, source, active, "
+                "revoked_at, created_at, source_bot_id, remote_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                tuple(fields[c] for c in cols) + (created_at, bot_id, remote_id),
+            )
+            counter["added"] += 1
+            return
+        # Une révocation faite dans l'application reste valable après synchronisation.
+        local_active = 1 if existing["active"] else 0
+        fields["active"] = 1 if (local_active and fields["active"]) else 0
+        fields["revoked_at"] = existing["revoked_at"] or fields["revoked_at"]
+        if any(existing[c] != fields[c] for c in cols):
+            self._conn.execute(
+                f"UPDATE warnings SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
+                tuple(fields[c] for c in cols) + (existing["id"],),
+            )
+            counter["updated"] += 1
+
+    def _apply_remote_sanction(self, bot_id: int, item: dict[str, Any], counter: dict[str, int],
+                               server_cache: dict[tuple[str, str], int | None]) -> None:
+        remote_id = _activity_int(item.get("id"))
+        if remote_id is None:
+            return
+        fields = {
+            "server_id": self._resolve_activity_server(item.get("server_id"), item.get("guild_id"), server_cache),
+            "guild_id": _activity_text(item.get("guild_id")),
+            "member_id": _activity_text(item.get("member_id")),
+            "member_name": str(item.get("member_name") or ""),
+            "type": str(item.get("type") or "warn"),
+            "reason": str(item.get("reason") or ""),
+            "duration_minutes": max(0, _activity_int(item.get("duration_minutes")) or 0),
+            "moderator": str(item.get("moderator") or "Manuel"),
+            "source": str(item.get("source") or "manuel"),
+            "status": str(item.get("status") or "Appliquée"),
+        }
+        cols = list(fields)
+        existing = self._conn.execute(
+            "SELECT * FROM sanctions WHERE source_bot_id=? AND remote_id=?", (bot_id, remote_id)
+        ).fetchone()
+        if existing is None:
+            created_at = str(item.get("created_at") or "") or now_iso()
+            self._conn.execute(
+                "INSERT INTO sanctions(server_id, guild_id, member_id, member_name, type, reason, duration_minutes, "
+                "moderator, source, status, created_at, source_bot_id, remote_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                tuple(fields[c] for c in cols) + (created_at, bot_id, remote_id),
+            )
+            counter["added"] += 1
+        elif any(existing[c] != fields[c] for c in cols):
+            self._conn.execute(
+                f"UPDATE sanctions SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
+                tuple(fields[c] for c in cols) + (existing["id"],),
+            )
+            counter["updated"] += 1
 
     # ----------------------------------------------------------------- images
     def add_image(self, kind: str, prompt: str, file_path: str, model: str, engine: str, width: int, height: int,

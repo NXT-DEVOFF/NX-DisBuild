@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import importlib
 import json
+import time
 import traceback
 from typing import Any
 
@@ -20,6 +21,10 @@ from core.engine import engine_module
 from ui.components import Pill, ScrollArea, btn, icon_button, refresh_style, reposition_toasts, show_toast
 from ui.icons import icon, logo_icon, logo_pixmap, pixmap
 from ui.theme import COLORS
+from ui.workers import FnWorker, vps_sync_task
+
+# Threads de synchronisation VPS encore actifs à la fermeture : laissés vivre jusqu'à la fin du processus.
+_ORPHAN_WORKERS: list[Any] = []
 
 # ---------------------------------------------------------------------------
 # Navigation
@@ -69,6 +74,8 @@ class MainWindow(QMainWindow):
     bot_state_signal = Signal(int, str, str)
     bot_log_signal = Signal(int, str, str)
     bot_event_signal = Signal(str)
+    VPS_ACTIVITY_SYNC_INTERVAL_MS = 60000  # synchronisation régulière de l'activité des bots VPS
+    VPS_ACTIVITY_MIN_GAP_S = 15.0  # délai minimal entre deux synchronisations automatiques
 
     def __init__(self, ctx: AppContext):
         super().__init__()
@@ -84,6 +91,10 @@ class MainWindow(QMainWindow):
         self.bot_remote_discord: dict[int, dict[str, Any]] = {}
         self.bot_logs: dict[int, list[tuple[str, str]]] = {}
         self._active_toasts: list[Any] = []
+        # Synchronisation de l'activité des bots hébergés sur le VPS (tickets, avertissements, sanctions).
+        self.vps_activity_worker: FnWorker | None = None
+        self._vps_activity_attempt_at = 0.0
+        self.vps_activity_synced_at = 0.0
 
         self.setWindowTitle("NX-DisBuild — Studio de serveurs Discord par IA")
         self.setWindowIcon(logo_icon())
@@ -102,6 +113,10 @@ class MainWindow(QMainWindow):
         self._update_topbar_for_width()
         self.refresh_server_combo()
         self.refresh_status_pills()
+        self._vps_sync_timer = QTimer(self)
+        self._vps_sync_timer.setInterval(self.VPS_ACTIVITY_SYNC_INTERVAL_MS)
+        self._vps_sync_timer.timeout.connect(self._vps_activity_tick)
+        self._vps_sync_timer.start()
         self.navigate("dashboard")
 
     # ------------------------------------------------------------------ UI
@@ -348,6 +363,88 @@ class MainWindow(QMainWindow):
 
     def toast(self, text: str, kind: str = "info") -> None:
         show_toast(self, text, kind)
+
+    # ------------------------------------------------- synchronisation du VPS
+    def _vps_activity_tick(self) -> None:
+        """Synchronisation régulière : ignorée quand la fenêtre est réduite ou masquée."""
+        try:
+            if not self.isVisible() or self.isMinimized():
+                return
+        except Exception:
+            pass
+        self.sync_vps_activity(manual=False)
+
+    def sync_vps_activity(self, manual: bool = False) -> None:
+        """Synchronise les tickets, avertissements et sanctions des bots hébergés sur le VPS.
+
+        Au clic (`manual=True`), un message indique le résultat ou la cause de l'échec. En automatique,
+        la synchronisation est limitée à une toutes les 15 secondes et les erreurs sont ignorées.
+        """
+        if self.vps_activity_worker is not None:
+            if manual:
+                self.toast("Synchronisation du VPS déjà en cours.", "info")
+            return
+        now = time.monotonic()
+        if not manual and self._vps_activity_attempt_at and (now - self._vps_activity_attempt_at) < self.VPS_ACTIVITY_MIN_GAP_S:
+            return
+        from core import vps as vps_core
+        try:
+            cfg = vps_core.load_config(self.ctx)
+        except Exception:
+            cfg = None
+        if cfg is None or not vps_core.is_configured(cfg):
+            if manual:
+                self.toast("Configurez d'abord le VPS dans la page Bots Discord.", "warning")
+            return
+        bot_ids = vps_core.hosted_bot_ids(self.ctx)
+        if not bot_ids:
+            if manual:
+                self.toast("Aucun bot hébergé sur le VPS à synchroniser.", "info")
+            return
+        self._vps_activity_attempt_at = now
+        worker = FnWorker(vps_sync_task, self.ctx, cfg)
+        worker.done.connect(lambda result, m=manual: self._on_vps_activity_done(result, m))
+        worker.failed.connect(lambda message, m=manual: self._on_vps_activity_failed(message, m))
+        worker.finished.connect(self._on_vps_worker_finished)
+        self.vps_activity_worker = worker
+        worker.start()
+
+    def _on_vps_worker_finished(self) -> None:
+        if self.vps_activity_worker is not None and not self.vps_activity_worker.isRunning():
+            self.vps_activity_worker = None
+
+    def _on_vps_activity_done(self, result: Any, manual: bool) -> None:
+        res = result if isinstance(result, dict) else {}
+        self.vps_activity_synced_at = time.time()
+        added = int(res.get("added") or 0)
+        updated = int(res.get("updated") or 0)
+        errors = res.get("errors") if isinstance(res.get("errors"), dict) else {}
+        changed = res.get("changed") if isinstance(res.get("changed"), list) else []
+        for key in changed:
+            if key in ("tickets", "warnings", "sanctions"):
+                self._dispatch_notify(key)
+        parts: list[str] = []
+        for key, label in (("tickets", "ticket"), ("warnings", "avertissement"), ("sanctions", "sanction")):
+            part = res.get(key)
+            n = int(part.get("added") or 0) if isinstance(part, dict) else 0
+            if n:
+                parts.append(f"{n} {label}{'s' if n > 1 else ''}")
+        text = f"{added} ajout{'s' if added > 1 else ''}" + (f" ({', '.join(parts)})" if parts else "")
+        text += f", {updated} mise{'s' if updated > 1 else ''} à jour"
+        if not added and not updated:
+            text = "aucun changement"
+        if manual:
+            if errors:
+                first = next(iter(errors.values()))
+                self.toast(f"Synchronisation VPS partielle : {text}. Échec : {str(first)[:140]}", "warning")
+            else:
+                self.toast(f"Synchronisation VPS terminée : {text}.", "success")
+        elif added:
+            self.toast(f"VPS : {text}.", "info")
+
+    def _on_vps_activity_failed(self, message: str, manual: bool) -> None:
+        if manual:
+            self.toast(f"Synchronisation du VPS impossible : {str(message)[:180]}", "error")
 
     # ------------------------------------------------------------- barre serveur
     def refresh_server_combo(self) -> None:
@@ -653,6 +750,26 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        try:
+            self._vps_sync_timer.stop()
+        except Exception:
+            pass
+        worker = self.vps_activity_worker
+        if worker is not None:
+            for sig in (worker.done, worker.failed, worker.finished):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            try:
+                worker.cancel()
+                if worker.isRunning():
+                    worker.wait(1500)
+                if worker.isRunning():
+                    _ORPHAN_WORKERS.append(worker)
+            except Exception:
+                pass
+            self.vps_activity_worker = None
         for page in list(self.pages.values()):
             if hasattr(page, "on_close"):
                 try:

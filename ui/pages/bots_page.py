@@ -32,7 +32,7 @@ from ui.icons import pixmap
 from ui.theme import COLORS, font
 from ui.workers import (
     FnWorker, fetch_guilds_task, validate_bot_token_task, vps_action_task, vps_install_task, vps_logs_task,
-    vps_status_task, vps_test_task,
+    vps_status_task, vps_test_task, vps_update_all_task,
 )
 
 DEV_PORTAL_URL = "https://discord.com/developers/applications"
@@ -74,6 +74,8 @@ _VPS_DISCORD_TEXT: dict[str, str] = {
     "error": "Erreur de connexion à Discord.",
     "unknown": "État de connexion Discord inconnu.",
 }
+# États VPS pour lesquels le bot est considéré comme installé sur le VPS.
+_VPS_INSTALLED_STATES = ("running", "starting", "stopped", "error")
 # Travailleurs VPS en cours : référencés jusqu'à leur fin pour ne jamais détruire un QThread actif.
 _ACTIVE_WORKERS: set[Any] = set()
 
@@ -440,7 +442,7 @@ class _BotCard(QFrame):
     clicked = Signal(int)
 
     def __init__(self, bot_id: int, name: str, subtitle: str, pill_text: str, pill_kind: str, selected: bool,
-                 parent: QWidget | None = None):
+                 parent: QWidget | None = None, update_available: bool = False):
         super().__init__(parent)
         self._bot_id = bot_id
         self.setObjectName("botCard")
@@ -464,6 +466,11 @@ class _BotCard(QFrame):
         # Nom et sous-titre tronqués avec « … » selon la place laissée par la pastille d'état.
         col.addWidget(ElidedLabel(name, size=13, weight=700))
         col.addWidget(ElidedLabel(subtitle, name="small"))
+        if update_available:
+            upd_pill = Pill("Mise à jour dispo", "warn", None)
+            upd_pill.setToolTip("Mise à jour du bot disponible : ouvrez la fiche du bot pour l'envoyer sur le VPS")
+            upd_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            col.addWidget(upd_pill, 0, Qt.AlignmentFlag.AlignLeft)
         lay.addLayout(col, 1)
         pill = Pill(pill_text, pill_kind, None)
         pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -494,6 +501,7 @@ class BotsPage(QWidget):
         self._log_count_lbl: QLabel | None = None
         self._d_state: dict[str, Any] | None = None
         self._vps_busy: dict[int, str] = {}
+        self._vps_bulk_busy = False
         self._vps_status_worker: FnWorker | None = None
         self._vps_status_at = 0.0
         self._closing = False
@@ -516,6 +524,13 @@ class BotsPage(QWidget):
             tooltip="Ouvrir le portail développeur Discord dans le navigateur",
             on_click=lambda: open_url(DEV_PORTAL_URL),
         ))
+        self.update_all_btn = btn(
+            "Tout mettre à jour sur le VPS", "upload", "soft",
+            tooltip="Mettre à jour sur le VPS tous les bots dont le code ou la configuration a changé",
+            on_click=self._vps_update_all,
+        )
+        self.update_all_btn.hide()
+        self.header.add_action(self.update_all_btn)
         self.add_btn = btn("Ajouter un bot", "plus", "primary", on_click=self._add_bot)
         self.header.add_action(self.add_btn)
         self.root.addWidget(self.header)
@@ -649,6 +664,59 @@ class BotsPage(QWidget):
             return "VPS actif · Discord ?", "warn"
         return _VPS_PILL.get(state, ("VPS", "muted"))
 
+    def _vps_update_needed(self, bot: dict[str, Any] | None) -> bool:
+        """Vrai quand le code du bot installé sur le VPS ne correspond plus à cette version de NX-DisBuild."""
+        if not bot or vps_core.bot_host_mode(bot) != "vps":
+            return False
+        try:
+            return vps_core.code_update_available(bot)
+        except Exception:
+            return False
+
+    def _vps_config_stale(self, bot: dict[str, Any]) -> bool:
+        """Vrai quand la configuration du serveur ou le jeton a changé depuis la dernière installation."""
+        meta = vps_core.bot_meta(bot)
+        try:
+            return bool(meta.get("vps_config_hash")) and meta.get("vps_config_hash") != vps_core.current_fingerprint(self.ctx, bot)
+        except Exception:
+            return False
+
+    def _vps_outdated_bots(self) -> list[dict[str, Any]]:
+        """Bots hébergés sur le VPS dont le code ou la configuration installé sur le VPS n'est plus à jour."""
+        out: list[dict[str, Any]] = []
+        for bot in self.ctx.db.list_bots():
+            if vps_core.bot_host_mode(bot) != "vps" or not self._has_token(bot):
+                continue
+            meta = vps_core.bot_meta(bot)
+            if not (meta.get("vps_installed_at") or meta.get("vps_code_hash")):
+                continue
+            if (self.main.bot_remote.get(bot["id"]) or ("", ""))[0] == "not_installed":
+                continue
+            if self._vps_update_needed(bot) or self._vps_config_stale(bot):
+                out.append(bot)
+        return out
+
+    def _refresh_update_all_btn(self) -> None:
+        """Affiche « Tout mettre à jour sur le VPS » quand au moins un bot hébergé sur le VPS a une mise à jour."""
+        button = self.update_all_btn
+        outdated = self._vps_outdated_bots()
+        if outdated:
+            names = ", ".join(str(b.get("name") or "") for b in outdated[:4])
+            if len(outdated) > 4:
+                names += ", …"
+            button.setToolTip(
+                f"Mettre à jour {len(outdated)} bot{'s' if len(outdated) > 1 else ''} sur le VPS "
+                f"(code du bot ou configuration) : {names}"
+            )
+        else:
+            button.setToolTip("Tous les bots hébergés sur le VPS sont à jour")
+        try:
+            vps_ready = vps_core.is_configured(vps_core.load_config(self.ctx))
+        except Exception:
+            vps_ready = False
+        button.setVisible(bool(outdated) and vps_ready)
+        button.setEnabled(bool(outdated) and vps_ready and not self._vps_bulk_busy and not any(self._vps_busy.values()))
+
     def _subtitle(self, bot: dict[str, Any]) -> str:
         if bot.get("username"):
             return f"@{bot['username']}"
@@ -748,6 +816,7 @@ class BotsPage(QWidget):
                 self._log_bot_id = None
                 self._log_count_lbl = None
                 self.count_pill.set("0 bot", "muted", None)
+                self._refresh_update_all_btn()
         finally:
             self._refreshing = False
 
@@ -759,10 +828,12 @@ class BotsPage(QWidget):
         for bot in bots:
             has_token = self._has_token(bot)
             st_label, st_kind = self._state_info(bot, has_token, vps_ready)
-            card = _BotCard(bot["id"], bot["name"], self._subtitle(bot), st_label, st_kind, bot["id"] == self._selected_id)
+            card = _BotCard(bot["id"], bot["name"], self._subtitle(bot), st_label, st_kind, bot["id"] == self._selected_id,
+                            update_available=self._vps_update_needed(bot))
             card.clicked.connect(self._select)
             self.list_scroll.add(card)
         self.list_scroll.add(None)
+        self._refresh_update_all_btn()
 
     def _select(self, bot_id: int) -> None:
         if bot_id == self._selected_id:
@@ -1042,11 +1113,15 @@ class BotsPage(QWidget):
                     disc = self._vps_discord(bot["id"])
                     dstate = str(disc.get("state") or "")
                     dmsg = str(disc.get("message") or "").strip()
-                    if (rem[0] in ("running", "starting", "stopped", "error") and dmsg
+                    if (rem[0] in _VPS_INSTALLED_STATES and dmsg
                             and not (rem[0] == "stopped" and dstate == "disconnected")):
                         text = f"{text} — {dmsg}"
                 else:
                     text = "Hébergement VPS : installez le bot sur votre VPS pour qu'il tourne même quand ce PC est éteint."
+                rem_state = rem[0] if rem else ""
+                if (has_token and self._vps_update_needed(bot)
+                        and rem_state in (*_VPS_INSTALLED_STATES, "unknown")):
+                    text = ("Mise à jour du bot disponible — " + text) if text else "Mise à jour du bot disponible."
             elif in_hosts and message:
                 text = message
             elif has_token:
@@ -1115,6 +1190,7 @@ class BotsPage(QWidget):
         rem = self.main.bot_remote.get(bot_id)
         rem_state, rem_msg = rem if rem else ("", "")
         busy = self._vps_busy.get(bot_id) or ""
+        needs_update = self._vps_update_needed(bot)
         lay.addWidget(Pill(f"VPS : {cfg.label}", "muted", "server"))
         lay.addWidget(btn("Configurer le VPS…", "settings", "ghost", size="sm", on_click=lambda: self._open_vps_dialog(bot)))
         refresh_btn = icon_button("refresh", "Actualiser l'état du bot sur le VPS", variant="ghost", size=28, icon_size=14,
@@ -1129,7 +1205,7 @@ class BotsPage(QWidget):
             prog = label(f"{busy}…", size=12.5, color=COLORS["text2"], wrap=True)
             extra.addWidget(prog)
             self._d_state["vps_progress"] = prog  # type: ignore[index]
-        elif rem_state in ("running", "starting", "stopped", "error"):
+        elif rem_state in _VPS_INSTALLED_STATES:
             disc = self._vps_discord(bot_id)
             dstate = str(disc.get("state") or "unknown")
             if dstate not in _VPS_DISCORD_PILL:
@@ -1142,11 +1218,7 @@ class BotsPage(QWidget):
             # Ligne 1 : état du service systemd (avec l'éventuel rappel de mise à jour de la configuration).
             svc_pill = _VPS_SERVICE_PILL.get(rem_state, ("Service : " + _VPS_TEXT.get(rem_state, rem_state), "muted"))
             svc_text = rem_msg or _VPS_TEXT.get(rem_state, "")
-            meta = vps_core.bot_meta(bot)
-            try:
-                stale = bool(meta.get("vps_config_hash")) and meta.get("vps_config_hash") != vps_core.current_fingerprint(self.ctx, bot)
-            except Exception:
-                stale = False
+            stale = self._vps_config_stale(bot)
             if stale:
                 svc_text = (svc_text + " " if svc_text else "") + (
                     "La configuration du serveur ou le jeton a changé depuis la dernière installation : "
@@ -1165,6 +1237,17 @@ class BotsPage(QWidget):
             disc_row.addWidget(Pill(disc_pill[0], disc_pill[1], "bot"), 0, Qt.AlignmentFlag.AlignTop)
             disc_row.addWidget(small(disc_text, wrap=True), 1)
             box_lay.addLayout(disc_row)
+            # Ligne 3 : code du bot plus ancien que cette version de NX-DisBuild.
+            if needs_update:
+                upd_row = QHBoxLayout()
+                upd_row.setSpacing(8)
+                upd_row.addWidget(Pill("Mise à jour du bot disponible", "warn", "upload"), 0, Qt.AlignmentFlag.AlignTop)
+                upd_row.addWidget(small(
+                    "Le code du bot installé sur le VPS ne correspond plus à cette version de NX-DisBuild : "
+                    "cliquez sur « Mettre à jour sur le VPS » ou sur « Tout mettre à jour sur le VPS » pour l'envoyer.",
+                    wrap=True,
+                ), 1)
+                box_lay.addLayout(upd_row)
             extra.addWidget(box)
         elif rem_state == "not_installed":
             extra.addWidget(small("Le bot n'est pas encore installé sur ce VPS : cliquez sur « Installer sur le VPS ».", wrap=True))
@@ -1172,7 +1255,7 @@ class BotsPage(QWidget):
             extra.addWidget(small(rem_msg or "VPS injoignable : vérifiez l'adresse, le réseau ou l'accès SSH.", wrap=True))
         else:
             extra.addWidget(small("Vérification de l'état du bot sur le VPS…", wrap=True))
-        installed = rem_state in ("running", "starting", "stopped", "error")
+        installed = rem_state in _VPS_INSTALLED_STATES
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         if not installed:
@@ -1181,8 +1264,9 @@ class BotsPage(QWidget):
             b.setEnabled(not busy)
             row2.addWidget(b)
         else:
-            b = btn("Mettre à jour sur le VPS", "upload", "soft", on_click=lambda: self._vps_install(bot),
-                    tooltip="Réenvoyer la configuration du serveur et redémarrer le bot sur le VPS")
+            b = btn("Mettre à jour sur le VPS", "upload", "primary" if needs_update else "soft",
+                    on_click=lambda: self._vps_install(bot),
+                    tooltip="Réenvoyer le code du bot et la configuration du serveur, puis redémarrer le bot sur le VPS")
             b.setEnabled(not busy)
             row2.addWidget(b)
             if rem_state in ("running", "starting"):
@@ -1349,14 +1433,9 @@ class BotsPage(QWidget):
             if self._closing:
                 return
             data = res if isinstance(res, dict) else {}
-            state = data.get("state") or "unknown"
-            vps_core.update_bot_meta(self.ctx.db, bot_id, vps_config_hash=data.get("config_hash"), vps_installed_at=now_iso())
-            self.ctx.log("vps", "Bot installé sur le VPS", bot["name"], "success" if state in ("running", "starting") else "warning",
-                         {"vps": cfg.label, "etat": state})
+            state = self._vps_apply_install_result(bot_id, data, cfg, log_action="Bot installé sur le VPS")
             self.main.toast(f"Bot « {bot['name']} » installé sur le VPS ({_VPS_TEXT.get(state, state)}).",
                             "success" if state == "running" else "info")
-            self.main.set_bot_remote_state(bot_id, state, data.get("message") or "",
-                                           discord=data.get("discord") if isinstance(data.get("discord"), dict) else {})
 
         def _failed(msg: str) -> None:
             self._vps_busy.pop(bot_id, None)
@@ -1367,6 +1446,105 @@ class BotsPage(QWidget):
             self._fail("Installation sur le VPS impossible", msg or "L'installation n'a pas pu aboutir.")
 
         self._run_worker(vps_install_task, (self.ctx, bot_id, cfg), _done, _failed, on_progress=_progress, pass_progress=True)
+
+    def _vps_update_all(self) -> None:
+        """Met à jour sur le VPS tous les bots dont le code ou la configuration a changé."""
+        if self._vps_bulk_busy or self._closing:
+            return
+        bots = self._vps_outdated_bots()
+        if not bots:
+            self.main.toast("Tous les bots hébergés sur le VPS sont à jour.", "info")
+            self._rebuild_list()
+            return
+        cfg = vps_core.load_config(self.ctx)
+        if not vps_core.is_configured(cfg):
+            self._open_vps_dialog(None)
+            return
+        count = len(bots)
+        if not confirm(
+            self, "Tout mettre à jour sur le VPS",
+            f"Mettre à jour {count} bot{'s' if count > 1 else ''} sur le VPS {cfg.label} ? Le code du bot et sa "
+            "configuration seront renvoyés, et chaque bot redémarrera brièvement.",
+            confirm_label="Tout mettre à jour", icon_name="upload",
+        ):
+            return
+        ids = [int(b["id"]) for b in bots]
+        names = {int(b["id"]): str(b.get("name") or f"Bot {b['id']}") for b in bots}
+        self._vps_bulk_busy = True
+        for bid in ids:
+            self._vps_busy[bid] = "Mise à jour en cours"
+        self._rebuild_list()
+        if self._selected_id is not None:
+            self._update_detail_state(self.ctx.db.get_bot(self._selected_id))
+        self.main.toast(f"Mise à jour de {count} bot{'s' if count > 1 else ''} sur le VPS {cfg.label}…", "info")
+
+        def _progress(msg: str) -> None:
+            if self._closing or self._d_state is None or self._selected_id not in ids:
+                return
+            lbl = self._d_state.get("vps_progress")
+            if lbl is not None:
+                try:
+                    lbl.setText(str(msg))
+                except RuntimeError:
+                    pass
+
+        def _cleanup_busy() -> None:
+            self._vps_bulk_busy = False
+            for bid in ids:
+                self._vps_busy.pop(bid, None)
+
+        def _done(res: Any) -> None:
+            _cleanup_busy()
+            if self._closing:
+                return
+            data = res if isinstance(res, dict) else {}
+            raw_results = data.get("results") if isinstance(data.get("results"), dict) else {}
+            raw_errors = data.get("errors") if isinstance(data.get("errors"), dict) else {}
+            ok = 0
+            for raw_id, r in raw_results.items():
+                bid = int(raw_id)
+                if not isinstance(r, dict):
+                    raw_errors[bid] = "Réponse d'installation invalide."
+                    continue
+                self._vps_apply_install_result(bid, r, cfg, log_action="Bot mis à jour sur le VPS", notify=False)
+                ok += 1
+            ok_ids = {int(k) for k in raw_results if isinstance(raw_results.get(k), dict)}
+            failed_ids: list[int] = []
+            failed_details: list[str] = []
+            for raw_id, err in raw_errors.items():
+                bid = int(raw_id)
+                if bid in ok_ids:
+                    continue
+                message = str(err or "Erreur inconnue.")
+                failed_ids.append(bid)
+                failed_details.append(f"« {names.get(bid, str(bid))} » : {message}")
+                self.ctx.log("vps", "Mise à jour sur le VPS échouée", names.get(bid, str(bid)), "error",
+                             {"vps": cfg.label, "erreur": message})
+            self.main.refresh_status_pills()
+            self._rebuild_list()
+            if self._selected_id is not None:
+                self._update_detail_state(self.ctx.db.get_bot(self._selected_id))
+            if failed_ids:
+                self.main.toast(
+                    f"Tout mettre à jour sur le VPS : {ok} bot{'s' if ok > 1 else ''} mis à jour, "
+                    f"{len(failed_ids)} en échec. Voir le détail.", "warning",
+                )
+                alert(self, "Mise à jour partielle sur le VPS",
+                      f"{ok} bot{'s' if ok > 1 else ''} mis à jour, {len(failed_ids)} en échec sur le VPS {cfg.label}.",
+                      kind="warning", details="\n\n".join(failed_details))
+            else:
+                self.main.toast(f"Tout mettre à jour sur le VPS : {ok} bot{'s' if ok > 1 else ''} mis à jour.", "success")
+
+        def _failed(msg: str) -> None:
+            _cleanup_busy()
+            if self._closing:
+                return
+            self._rebuild_list()
+            if self._selected_id is not None:
+                self._update_detail_state(self.ctx.db.get_bot(self._selected_id))
+            self._fail("Mise à jour des bots sur le VPS impossible", msg or "L'opération n'a pas pu aboutir.")
+
+        self._run_worker(vps_update_all_task, (self.ctx, ids, cfg), _done, _failed, on_progress=_progress, pass_progress=True)
 
     def _vps_action(self, bot: dict[str, Any], action: str) -> None:
         bot_id = bot["id"]
@@ -1398,7 +1576,7 @@ class BotsPage(QWidget):
             state = data.get("state") or "unknown"
             message = data.get("message") or ""
             if action == "uninstall":
-                vps_core.update_bot_meta(self.ctx.db, bot_id, vps_config_hash=None, vps_installed_at=None)
+                vps_core.update_bot_meta(self.ctx.db, bot_id, vps_config_hash=None, vps_code_hash=None, vps_installed_at=None)
                 self.ctx.log("vps", "Bot désinstallé du VPS", bot["name"], "success", {"vps": cfg.label})
                 self.main.toast(f"Bot « {bot['name']} » désinstallé du VPS.", "success")
                 self.main.set_bot_remote_state(bot_id, "not_installed", "Non installé sur le VPS", discord={})
@@ -1632,6 +1810,23 @@ class BotsPage(QWidget):
         self.ctx.log("securite", "Jeton de bot mis à jour", bot["name"], "success", {"application_id": app_id})
         self.main.toast("Jeton mis à jour et sécurisé dans le coffre Windows.", "success")
         self.refresh()
+
+    def _vps_apply_install_result(self, bot_id: int, data: dict[str, Any], cfg: Any, *, log_action: str,
+                                  notify: bool = True) -> str:
+        """Enregistre le résultat d'une installation ou mise à jour sur le VPS : méta, journal, état affiché."""
+        state = str(data.get("state") or "unknown")
+        vps_core.update_bot_meta(self.ctx.db, bot_id, vps_config_hash=data.get("config_hash"),
+                                 vps_code_hash=data.get("code_hash"), vps_installed_at=now_iso())
+        bot = self.ctx.db.get_bot(bot_id)
+        name = str(bot["name"]) if bot else f"Bot {bot_id}"
+        self.ctx.log("vps", log_action, name, "success" if state in ("running", "starting") else "warning",
+                     {"vps": cfg.label, "etat": state})
+        self.main.set_bot_remote_state(
+            bot_id, state, str(data.get("message") or ""),
+            discord=data.get("discord") if isinstance(data.get("discord"), dict) else {},
+            notify=notify,
+        )
+        return state
 
     # --- démarrer / arrêter
     def _start_bot(self, bot: dict[str, Any]) -> None:

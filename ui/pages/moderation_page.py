@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from core import vps as vps_core
 from core.plan import SANCTION_LABELS, TICKET_TYPE_EMOJI, TICKET_TYPE_LABELS
 from core.utils import human_datetime, truncate
 from ui.components import (
@@ -222,7 +223,12 @@ class ModerationPage(QWidget):
         root.addWidget(PageHeader(
             "Modération & journaux",
             "Journal d'activité, avertissements, sanctions et historique des tickets.",
-            [btn("Actualiser", "refresh", on_click=self._refresh_all)],
+            [
+                btn("Synchroniser le VPS", "server",
+                    tooltip="Lire les tickets, avertissements et sanctions enregistrés par les bots hébergés sur le VPS",
+                    on_click=self._sync_vps),
+                btn("Actualiser", "refresh", on_click=self._refresh_all),
+            ],
         ))
 
         # Barre d'onglets segmentée
@@ -318,7 +324,9 @@ class ModerationPage(QWidget):
         self._w_pill_active = Pill("0 actif", "warn", "warning")
         self._w_pill_revoked = Pill("0 révoqué", "muted", "check")
         lay.addWidget(row(self._w_pill_active, self._w_pill_revoked, None, spacing=8))
-        self.warn_card = _TableCard(["Date", "Membre", "Modérateur", "Raison", "Source", "Statut", "Action"], stretch_col=3)
+        self.warn_card = _TableCard(
+            ["Date", "Membre", "Modérateur", "Raison", "Source", "Origine", "Statut", "Action"], stretch_col=3,
+        )
         lay.addWidget(self.warn_card, 1)
         return tab
 
@@ -337,7 +345,7 @@ class ModerationPage(QWidget):
             None, spacing=8,
         ))
         self.sanction_card = _TableCard(
-            ["Date", "Membre", "Type", "Durée", "Raison", "Modérateur", "Source", "Statut"], stretch_col=4,
+            ["Date", "Membre", "Type", "Durée", "Raison", "Modérateur", "Source", "Origine", "Statut"], stretch_col=4,
         )
         lay.addWidget(self.sanction_card, 1)
         return tab
@@ -364,7 +372,9 @@ class ModerationPage(QWidget):
         line.addWidget(self._tk_pill_open)
         line.addWidget(self._tk_pill_closed)
         lay.addLayout(line)
-        self.ticket_card = _TableCard(["Date", "Type", "Sujet", "Ouvreur", "Statut", "Salon", "Réclamé par"], stretch_col=2)
+        self.ticket_card = _TableCard(
+            ["Date", "Type", "Sujet", "Ouvreur", "Statut", "Salon", "Réclamé par", "Origine"], stretch_col=2,
+        )
         lay.addWidget(self.ticket_card, 1)
         return tab
 
@@ -391,6 +401,26 @@ class ModerationPage(QWidget):
             self._switch_tab(self.TABS.index(tab))
         else:
             self._refresh_tab(self.TABS[max(0, self.stack.currentIndex())])
+        try:
+            self.main.sync_vps_activity()  # synchronisation automatique (limitée à une toutes les 15 s)
+        except Exception:
+            pass
+
+    def _sync_vps(self) -> None:
+        """Bouton « Synchroniser le VPS » : lit l'activité des bots hébergés sur le VPS."""
+        self.main.sync_vps_activity(manual=True)
+
+    def _origin_bots(self) -> dict[int, Any]:
+        """Cache bot_id → bot pour afficher l'origine sans une requête SQL par cellule."""
+        try:
+            return {int(b["id"]): b for b in self.ctx.db.list_bots()}
+        except Exception:
+            return {}
+
+    def _origin_item(self, row: dict[str, Any], bots: dict[int, Any]) -> QTableWidgetItem:
+        is_vps = bool(row.get("source_bot_id"))
+        return _item(vps_core.activity_origin_label(self.ctx, row, bots),
+                     color=COLORS["accent"] if is_vps else COLORS["text3"])
 
     def on_topic(self, topic: str) -> None:
         if topic == "operations":
@@ -690,6 +720,7 @@ class ModerationPage(QWidget):
             return
         self.warn_card.show_table()
         table.setRowCount(len(rows))
+        bots = self._origin_bots()
         for r, w in enumerate(rows):
             is_active = bool(w.get("active"))
             member = str(w.get("member_name") or w.get("member_id") or "—")
@@ -699,15 +730,16 @@ class ModerationPage(QWidget):
             table.setItem(r, 2, _item(str(w.get("moderator") or "—"), color=COLORS["text2"]))
             table.setItem(r, 3, _item(truncate(reason, 70), tooltip=reason or None, color=COLORS["text2"]))
             table.setItem(r, 4, _item(str(w.get("source") or "manuel").capitalize(), color=COLORS["text3"]))
-            table.setCellWidget(r, 5, _pill_cell(Pill("Actif", "warn", "warning") if is_active else Pill("Révoqué", "muted", "check")))
+            table.setItem(r, 5, self._origin_item(w, bots))
+            table.setCellWidget(r, 6, _pill_cell(Pill("Actif", "warn", "warning") if is_active else Pill("Révoqué", "muted", "check")))
             if is_active:
                 btn_revoke = btn("Révoquer", "undo", "danger", size="xs")
                 btn_revoke.clicked.connect(
                     lambda checked=False, wid=int(w["id"]), m=member, rs=reason: self._revoke_warning(wid, m, rs)
                 )
-                table.setCellWidget(r, 6, _button_cell(btn_revoke))
+                table.setCellWidget(r, 7, _button_cell(btn_revoke))
             else:
-                table.setItem(r, 6, _item("—", color=COLORS["text4"]))
+                table.setItem(r, 7, _item("—", color=COLORS["text4"]))
         self.warn_card.fit_columns()
 
     def _revoke_warning(self, warning_id: int, member: str, reason: str) -> None:
@@ -767,6 +799,7 @@ class ModerationPage(QWidget):
             return
         self.sanction_card.show_table()
         table.setRowCount(len(rows))
+        bots = self._origin_bots()
         for r, s in enumerate(rows):
             stype = (s.get("type") or "warn").lower()
             short_label, kind = SANCTION_SHORT.get(stype, (stype.capitalize(), "muted"))
@@ -782,7 +815,8 @@ class ModerationPage(QWidget):
             table.setItem(r, 4, _item(truncate(reason, 70), tooltip=(f"{full_label} — {reason}" if reason else full_label), color=COLORS["text2"]))
             table.setItem(r, 5, _item(str(s.get("moderator") or "—"), color=COLORS["text2"]))
             table.setItem(r, 6, _item(str(s.get("source") or "manuel").capitalize(), color=COLORS["text3"]))
-            table.setCellWidget(r, 7, _pill_cell(Pill(status, status_kind, "check" if status_kind == "ok" else "clock")))
+            table.setItem(r, 7, self._origin_item(s, bots))
+            table.setCellWidget(r, 8, _pill_cell(Pill(status, status_kind, "check" if status_kind == "ok" else "clock")))
         self.sanction_card.fit_columns()
 
     # ------------------------------------------------------------------ tickets
@@ -837,6 +871,7 @@ class ModerationPage(QWidget):
             return
         self.ticket_card.show_table()
         table.setRowCount(len(rows))
+        bots = self._origin_bots()
         for r, t in enumerate(rows):
             ttype = str(t.get("type") or "support").lower()
             type_text = f"{TICKET_TYPE_EMOJI.get(ttype, '🎫')} {TICKET_TYPE_LABELS.get(ttype, ttype.capitalize())}"
@@ -851,4 +886,5 @@ class ModerationPage(QWidget):
             table.setCellWidget(r, 4, _pill_cell(Pill("Ouvert", "ok", "ticket") if is_open else Pill("Fermé", "muted", "check")))
             table.setItem(r, 5, _item(f"#{channel_id}" if channel_id else "—", mono=True, color=COLORS["text3"], tooltip=channel_id or None))
             table.setItem(r, 6, _item(str(t.get("claimed_by") or "—"), color=COLORS["text2"]))
+            table.setItem(r, 7, self._origin_item(t, bots))
         self.ticket_card.fit_columns()

@@ -257,6 +257,43 @@ def vps_install_task(ctx: Any, bot_id: int, cfg: Any, progress: Callable[[str], 
     return vps.install_bot(ctx, bot_id, cfg, progress=progress, is_cancelled=is_cancelled)
 
 
+def vps_update_all_task(ctx: Any, bot_ids: list[int], cfg: Any, progress: Callable[[str], None] | None = None,
+                        is_cancelled: Callable[[], bool] | None = None) -> dict[str, Any]:
+    """Met à jour sur le VPS plusieurs bots (code + configuration), l'un après l'autre.
+
+    Retourne {"results": {bot_id: résultat d'installation}, "errors": {bot_id: message d'erreur}}.
+    """
+    from core import vps
+    total = len(bot_ids)
+    results: dict[int, dict[str, Any]] = {}
+    errors: dict[int, str] = {}
+    for index, raw_id in enumerate(bot_ids, 1):
+        bid = int(raw_id)
+        if is_cancelled is not None and is_cancelled():
+            errors[bid] = "Mise à jour annulée."
+            continue
+        bot = ctx.db.get_bot(bid)
+        name = str(bot["name"]) if bot else f"Bot {bid}"
+        if progress is not None:
+            try:
+                progress(f"Mise à jour {index}/{total} : {name}…")
+            except Exception:
+                pass
+
+        def _bot_progress(message: str, _name: str = name, _index: int = index) -> None:
+            if progress is not None:
+                try:
+                    progress(f"{_name} ({_index}/{total}) : {message}")
+                except Exception:
+                    pass
+
+        try:
+            results[bid] = vps.install_bot(ctx, bid, cfg, progress=_bot_progress, is_cancelled=is_cancelled)
+        except Exception as exc:  # un bot en échec ne bloque pas les autres
+            errors[bid] = str(exc) or exc.__class__.__name__
+    return {"results": results, "errors": errors}
+
+
 def vps_action_task(cfg: Any, bot_id: int, action: str) -> dict[str, Any]:
     """Démarre, arrête ou désinstalle le service du bot sur le VPS."""
     from core import vps
@@ -267,6 +304,12 @@ def vps_logs_task(cfg: Any, bot_id: int, lines: int = 120) -> str:
     """Dernières lignes du journal systemd du bot sur le VPS."""
     from core import vps
     return vps.fetch_logs(cfg, bot_id, lines)
+
+
+def vps_sync_task(ctx: Any, cfg: Any) -> dict[str, Any]:
+    """Synchronise les tickets, avertissements et sanctions des bots hébergés sur le VPS."""
+    from core import vps
+    return vps.sync_activity(ctx, cfg)
 
 
 def safe_trace(exc: BaseException) -> str:

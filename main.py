@@ -191,6 +191,7 @@ def run_self_test() -> int:
             from core import vps
             assert vps.paramiko is not None, "module SSH paramiko absent"
             bot_id = ctx.db.add_bot("Autotest VPS")
+            act_sid: int | None = None
             try:
                 ctx.db.update_bot(bot_id, application_id="123456789012345678", username="autotest")
                 vps.update_bot_meta(ctx.db, bot_id, host="vps")
@@ -230,11 +231,130 @@ def run_self_test() -> int:
                 )
                 assert st_discord["state"] == "running"
                 assert st_discord["discord"]["state"] == "connected" and st_discord["discord"]["user"] == "Bot#1"
+                code_fp = vps.code_fingerprint()
+                assert len(code_fp) == 64, "empreinte du code du bot invalide"
+                legacy_meta = {"config_json": _json.dumps({"host": "vps", "vps_installed_at": "2026-01-01"})}
+                assert vps.code_update_available(legacy_meta), "mise à jour du code du bot non détectée"
+                legacy_meta["config_json"] = _json.dumps({"host": "vps", "vps_installed_at": "2026-01-01", "vps_code_hash": code_fp})
+                assert not vps.code_update_available(legacy_meta), "mise à jour du code du bot détectée à tort"
+                # Activité VPS : tickets, avertissements et sanctions importés avec leur origine (SSH simulé)
+                from templates.library import build_template_plan
+                act_sid = ctx.create_server(build_template_plan("support"), template="support", source="test")
+                ctx.db.save_guild_config("999", act_sid, {"channels": {}, "roles": {}}, {})
+                vps.update_bot_meta(ctx.db, bot_id, host="vps", vps_installed_at="2026-01-01T00:00:00")
+                assert vps.hosted_bot_ids(ctx) == [bot_id], "bot hébergé non détecté"
+                payload_act = {
+                    "tickets": [
+                        {"id": 1, "server_id": act_sid, "guild_id": "999", "channel_id": "555", "panel_key": "support",
+                         "type": "support", "subject": "Support", "opener_id": "42", "opener_name": "Test",
+                         "status": "open", "claimed_by": None, "closed_at": None, "closed_by": None, "notes": None,
+                         "created_at": "2026-12-29 10:00:00"},
+                        {"id": 2, "server_id": None, "guild_id": "999", "channel_id": "556", "panel_key": "support",
+                         "type": "support", "subject": "Via guilde", "opener_id": "43", "opener_name": "Membre",
+                         "status": "closed", "claimed_by": "Staff", "closed_at": "2026-12-29 11:00:00",
+                         "closed_by": "Staff", "notes": "", "created_at": "2026-12-29 10:30:00"},
+                    ],
+                    "warnings": [
+                        {"id": 7, "server_id": act_sid, "guild_id": "999", "member_id": "42", "member_name": "Test",
+                         "moderator": "Auto-modération", "reason": "Mot interdit : test", "source": "automod",
+                         "active": 1, "created_at": "2026-12-29 10:05:00", "revoked_at": None},
+                    ],
+                    "sanctions": [
+                        {"id": 9, "server_id": None, "guild_id": "999", "member_id": "42", "member_name": "Test",
+                         "type": "mute", "reason": "Mot interdit : test", "duration_minutes": 10,
+                         "moderator": "Auto-modération", "source": "automod", "status": "Appliquée",
+                         "created_at": "2026-12-29 10:05:00"},
+                    ],
+                }
+                holder = {"out": ""}
+
+                def _activity_out() -> str:
+                    return "NX_ACTIVITY_BEGIN\n" + _json.dumps(payload_act, ensure_ascii=False) + "\nNX_ACTIVITY_END\n"
+
+                class _FakeRemote:
+                    def __init__(self, _cfg):
+                        pass
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *_exc):
+                        return False
+
+                    def run(self, command, *, stdin_bytes=None, timeout=120.0):
+                        assert "state.db" in command and b"sqlite3" in (stdin_bytes or b""), "commande d'activité invalide"
+                        return vps.ExecResult(0, holder["out"], "")
+
+                holder["out"] = _activity_out()
+                orig_remote = vps.RemoteSession
+                vps.RemoteSession = _FakeRemote
+                try:
+                    res_act = vps.sync_activity(ctx, cfg)
+                    assert res_act["bots"] == 1 and not res_act["errors"], res_act
+                    assert res_act["tickets"]["added"] == 2 and res_act["warnings"]["added"] == 1, res_act
+                    assert res_act["sanctions"]["added"] == 1, res_act
+                    res_act2 = vps.sync_activity(ctx, cfg, [bot_id])
+                    assert res_act2["tickets"] == {"added": 0, "updated": 0}, res_act2
+                    tickets_act = {t["remote_id"]: t for t in ctx.db.list_tickets() if t.get("source_bot_id") == bot_id}
+                    assert tickets_act[1]["server_id"] == act_sid and tickets_act[2]["server_id"] == act_sid, tickets_act
+                    warn_act = next(w for w in ctx.db.list_warnings() if w.get("source_bot_id") == bot_id)
+                    assert warn_act["server_id"] == act_sid and warn_act["active"] == 1, warn_act
+                    sanc_act = next(s for s in ctx.db.list_sanctions() if s.get("source_bot_id") == bot_id)
+                    assert sanc_act["server_id"] == act_sid and sanc_act["duration_minutes"] == 10, sanc_act
+                    assert vps.activity_origin_label(ctx, tickets_act[1]) == "VPS · Autotest VPS"
+                    assert vps.activity_origin_label(ctx, {"source_bot_id": None}) == "Ce PC"
+                    ctx.db.revoke_warning(warn_act["id"])
+                    payload_act["tickets"][0]["status"] = "closed"
+                    payload_act["tickets"][0]["closed_by"] = "Staff"
+                    holder["out"] = _activity_out()
+                    res_act3 = vps.sync_activity(ctx, cfg, [bot_id])
+                    assert res_act3["tickets"] == {"added": 0, "updated": 1}, res_act3
+                    assert ctx.db.get_ticket(tickets_act[1]["id"])["status"] == "closed"
+                    warn_after = next(w for w in ctx.db.list_warnings() if w["id"] == warn_act["id"])
+                    assert not warn_after["active"], "révocation locale perdue après synchronisation"
+                    holder["out"] = "NX_ACTIVITY_BEGIN\n{invalide\nNX_ACTIVITY_END\n"
+                    res_act4 = vps.sync_activity(ctx, cfg, [bot_id])
+                    assert res_act4["bots"] == 0 and bot_id in res_act4["errors"], res_act4
+                finally:
+                    vps.RemoteSession = orig_remote
                 emit(f"         paramiko {vps.paramiko.__version__}, bundle {len(bundle)} fichiers, bot autonome chargé hors ligne")
                 emit("         état Discord du bot VPS : connected (Bot#1) lu depuis status.json")
+                emit("         empreinte du code du bot et détection des mises à jour : OK")
+                emit("         activité VPS : tickets, avertissements et sanctions importés avec origine (VPS · bot / Ce PC)")
+                live_host = (os.environ.get("NXDISBUILD_SELFTEST_VPS_HOST") or "").strip()
+                if live_host:
+                    # Vérification réelle facultative : l'exécutable interroge un VPS par SSH et importe son activité.
+                    live_cfg = vps.VpsConfig(
+                        host=live_host, port=int(os.environ.get("NXDISBUILD_SELFTEST_VPS_PORT") or 22),
+                        user=(os.environ.get("NXDISBUILD_SELFTEST_VPS_USER") or "root").strip(),
+                        auth="password", password=os.environ.get("NXDISBUILD_SELFTEST_VPS_PASSWORD") or "")
+                    live_ids = [int(x) for x in (os.environ.get("NXDISBUILD_SELFTEST_VPS_BOTS") or "").replace(" ", ",").split(",")
+                                if x.strip()]
+                    assert live_ids, "NXDISBUILD_SELFTEST_VPS_BOTS manquant"
+                    live = vps.sync_activity(ctx, live_cfg, live_ids)
+                    assert live["bots"] == len(live_ids) and not live["errors"], live
+                    emit(f"         VPS réel {live_host} : {live['bots']} bot(s), tickets {live['tickets']}, "
+                         f"avertissements {live['warnings']}, sanctions {live['sanctions']}")
+                    # État réel de connexion Discord (service systemd + status.json du bot), lu par l'exécutable.
+                    live_status = vps.status_many(live_cfg, live_ids)
+                    expect = (os.environ.get("NXDISBUILD_SELFTEST_VPS_EXPECT_DISCORD") or "").strip().lower()
+                    for lid in live_ids:
+                        st_live = live_status.get(lid) or {}
+                        assert st_live.get("state") in ("running", "starting", "stopped", "error"), st_live
+                        disc_live = st_live.get("discord") if isinstance(st_live.get("discord"), dict) else {}
+                        assert disc_live.get("state") in vps._DISCORD_CONNECTIONS, disc_live
+                        if expect:
+                            assert disc_live.get("state") == expect, disc_live
+                        emit(f"         VPS réel {live_host}, bot {lid} : service {st_live.get('state')}, "
+                             f"Discord {disc_live.get('state')} — {disc_live.get('message')}")
             finally:
                 try:
                     ctx.db.delete_bot(bot_id)
+                except Exception:
+                    pass
+                try:
+                    if act_sid is not None:
+                        ctx.delete_server(act_sid)
                 except Exception:
                     pass
         check("Hébergement VPS (SSH, bundle du bot autonome, service systemd)", c_vps)
