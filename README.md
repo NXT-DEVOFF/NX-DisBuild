@@ -185,6 +185,8 @@ git push origin v1.1.0
 
 Pour rédiger les notes à la main, créez `.github/release-notes/<étiquette>.md` (par exemple `.github/release-notes/v1.0.0.md`) : le workflow utilise ce fichier à la place des notes générées depuis les commits, et il met aussi les notes à jour si la version existe déjà.
 
+Pour remplacer les fichiers joints et les notes d'une version déjà publiée sans déplacer son étiquette, lancez le workflow à la main (onglet **Actions** → **Publication d'une version** → **Run workflow**) avec l'étiquette (par exemple `v1.0.0`) ; laissez la référence vide pour construire le code de la branche principale.
+
 Les applications installées voient alors la nouvelle version à leur prochaine vérification (au lancement ou avec **Vérifier les mises à jour**). La vérification lit la dernière version publiée par GitHub, qui ignore les pré-versions.
 
 Voir `INSTALLATION.md` pour la construction de l'exécutable et le détail de l'installation.

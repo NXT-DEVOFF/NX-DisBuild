@@ -7,10 +7,24 @@ name: Publication d'une version
 # sinon elles sont générées à partir des commits. Une étiquette avec suffixe
 # (v1.1.0-beta.1) est publiée comme pré-version : la vérification des mises à jour de
 # l'application lit GitHub « latest », qui ignore les pré-versions.
+# Le workflow peut aussi être lancé à la main (onglet Actions → Run workflow) avec une
+# étiquette pour remplacer ses fichiers joints et mettre à jour ses notes ; le code est
+# alors construit depuis la référence indiquée (branche principale si elle est vide).
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Étiquette à publier ou à mettre à jour (par exemple v1.0.0)"
+        required: true
+        type: string
+      ref:
+        description: "Référence du code à construire (vide = branche principale)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -26,6 +40,8 @@ jobs:
     steps:
       - name: Récupérer le dépôt
         uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
 
       - name: Installer Python 3.12
         uses: actions/setup-python@v7
@@ -41,10 +57,12 @@ jobs:
 
       - name: Vérifier que le tag correspond à la version de l'application
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version=$(python main.py --version | awk '{print $2}' | tr -d '\r')
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::Le tag $GITHUB_REF_NAME ne correspond pas à APP_VERSION ($version) dans core/paths.py."
+          if [ "v$version" != "$RELEASE_TAG" ]; then
+            echo "::error::Le tag $RELEASE_TAG ne correspond pas à APP_VERSION ($version) dans core/paths.py."
             exit 1
           fi
 
@@ -80,8 +98,9 @@ jobs:
       - name: Publier la version dans GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $notesFile = ".github/release-notes/$tag.md"
           $assets = @("dist/NX-DisBuild.exe", "dist/NX-DisBuild.exe.sha256")
           $pre = @()
