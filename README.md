@@ -21,8 +21,10 @@ Application Windows de bureau (PySide6) : interface 100 % française, thème som
 Vérification autonome (sans ouvrir de fenêtre) :
 
 ```bash
+NX-DisBuild.exe --self-test
+# ou, après une construction locale :
 dist\NX-DisBuild.exe --self-test
-# ou
+# ou depuis les sources :
 .venv/Scripts/python.exe main.py --self-test
 ```
 

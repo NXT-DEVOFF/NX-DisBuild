@@ -18,10 +18,11 @@ un accès Internet sur le VPS (pour installer `discord.py`) et le compte `root` 
 
 ## 2. Installation de l'exécutable (recommandée)
 
-1. Téléchargez `NX-DisBuild.exe` depuis la dernière version publiée : https://github.com/NXT-DEVOFF/NX-DisBuild/releases/latest (le fichier `NX-DisBuild.exe.sha256` donne son empreinte SHA-256 ; après une construction locale, l'exécutable se trouve dans `dist\NX-DisBuild.exe`).
-2. Copiez `NX-DisBuild.exe` où vous le souhaitez (par exemple sur le Bureau ou dans `C:\Program Files\NX-DisBuild\`).
-3. Double-cliquez sur `NX-DisBuild.exe`. La fenêtre s'ouvre sur le Tableau de bord.
-4. Vérification facultative en ligne de commande :
+Téléchargez `NX-DisBuild.exe` depuis la [dernière version publiée sur GitHub Releases](https://github.com/NXT-DEVOFF/NX-DisBuild/releases/latest) ; le fichier `NX-DisBuild.exe.sha256` donne son empreinte SHA-256. Après une construction locale (section 4), l'exécutable se trouve dans `dist\NX-DisBuild.exe`.
+
+1. Copiez `NX-DisBuild.exe` où vous le souhaitez (par exemple sur le Bureau ou dans `C:\Program Files\NX-DisBuild\`).
+2. Double-cliquez sur `NX-DisBuild.exe`. La fenêtre s'ouvre sur le Tableau de bord.
+3. Vérification facultative en ligne de commande :
 
 ```bat
 NX-DisBuild.exe --self-test
