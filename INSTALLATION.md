@@ -124,7 +124,8 @@ Pour régénérer l'icône : `.venv\Scripts\python.exe tools\make_ico.py`.
 | VPS : « n'est pas root et sudo sans mot de passe est refusé » | Compte SSH sans droit d'installation | Utilisez le compte `root`, ou autorisez `sudo` sans mot de passe pour ce compte (`NOPASSWD` dans `sudoers`). |
 | VPS : « systemd est introuvable sur ce VPS » | Distribution sans systemd | Utilisez un VPS Linux avec systemd (Debian, Ubuntu, Fedora…). |
 | VPS : « Installation de la bibliothèque discord.py impossible » | VPS sans accès Internet ou disque plein | Vérifiez l'accès Internet du VPS et l'espace disque libre. |
-| Pastilles « VPS injoignable » ou « VPS erreur » | VPS éteint, réseau coupé ou service en échec | Vérifiez le VPS et l'accès SSH, puis cliquez sur **Journal du VPS** (page Bots Discord) pour voir la cause. L'état se rafraîchit toutes les 25 secondes. |
+| Pastilles « VPS injoignable », « VPS erreur » ou « VPS erreur Discord » | VPS éteint, réseau coupé, service en échec ou connexion Discord refusée | Vérifiez le VPS et l'accès SSH, puis cliquez sur **Journal du VPS** (page Bots Discord) pour voir la cause. L'état se rafraîchit toutes les 25 secondes. |
+| « Discord : état inconnu » ou « État de connexion Discord indisponible » | Bot installé avant l'ajout de l'état de connexion Discord, ou bot figé (plus de battement de cœur depuis 30 s) | Cliquez sur **Mettre à jour sur le VPS** (page Bots Discord, fiche du bot). Si l'état reste inconnu alors que le service est actif, consultez le **Journal du VPS**. |
 | Coffre indisponible | Gestionnaire d'identification Windows inaccessible | Vérifiez votre session Windows ; l'application bascule automatiquement sur le chiffrement DPAPI. |
 | L'application ne démarre pas | Rapport d'erreur | Consultez `%LOCALAPPDATA%\NX-DisBuild\logs\nxdisbuild.log`. |
 

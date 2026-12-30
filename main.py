@@ -222,7 +222,16 @@ def run_self_test() -> int:
                 store.update_ticket(tid, status="closed", closed_at="2026-01-01 00:00:00")
                 assert store.find_open_ticket_by_channel("555") is None
                 store.close()
+                assert callable(getattr(mod, "write_status", None)) and callable(getattr(mod, "status_payload", None))
+                st_discord = vps._parse_status(
+                    "NX_STATE=active\nNX_NOW=1000\nNX_STATUS_BEGIN\n"
+                    "{\"state\": \"running\", \"connection\": \"connected\", \"connected\": true, "
+                    "\"user\": \"Bot#1\", \"updated_at\": 998}\nNX_STATUS_END\n"
+                )
+                assert st_discord["state"] == "running"
+                assert st_discord["discord"]["state"] == "connected" and st_discord["discord"]["user"] == "Bot#1"
                 emit(f"         paramiko {vps.paramiko.__version__}, bundle {len(bundle)} fichiers, bot autonome chargé hors ligne")
+                emit("         état Discord du bot VPS : connected (Bot#1) lu depuis status.json")
             finally:
                 try:
                     ctx.db.delete_bot(bot_id)

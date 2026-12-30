@@ -51,6 +51,29 @@ _VPS_TEXT: dict[str, str] = {
     "running": "actif sur le VPS", "starting": "démarrage sur le VPS", "error": "erreur sur le VPS",
     "stopped": "arrêté sur le VPS", "not_installed": "non installé sur le VPS", "unknown": "état inconnu",
 }
+# Complément : état réel de la connexion Discord du bot hébergé sur le VPS (fichier status.json du bot).
+_VPS_SERVICE_PILL: dict[str, tuple[str, str]] = {
+    "running": ("Service : actif", "ok"),
+    "starting": ("Service : démarrage…", "accent"),
+    "error": ("Service : erreur", "err"),
+    "stopped": ("Service : arrêté", "muted"),
+}
+_VPS_DISCORD_PILL: dict[str, tuple[str, str]] = {
+    "connected": ("Discord : connecté", "ok"),
+    "connecting": ("Discord : connexion…", "accent"),
+    "reconnecting": ("Discord : reconnexion…", "warn"),
+    "disconnected": ("Discord : déconnecté", "muted"),
+    "error": ("Discord : erreur", "err"),
+    "unknown": ("Discord : état inconnu", "warn"),
+}
+_VPS_DISCORD_TEXT: dict[str, str] = {
+    "connected": "Connecté à Discord.",
+    "connecting": "Connexion à Discord en cours…",
+    "reconnecting": "Déconnexion de Discord : tentative de reconnexion…",
+    "disconnected": "Non connecté à Discord.",
+    "error": "Erreur de connexion à Discord.",
+    "unknown": "État de connexion Discord inconnu.",
+}
 # Travailleurs VPS en cours : référencés jusqu'à leur fin pour ne jamais détruire un QThread actif.
 _ACTIVE_WORKERS: set[Any] = set()
 
@@ -579,8 +602,7 @@ class BotsPage(QWidget):
                 vps_ready = vps_core.is_configured(vps_core.load_config(self.ctx))
             if not vps_ready:
                 return "VPS à configurer", "warn"
-            state = (self.main.bot_remote.get(bot["id"]) or ("", ""))[0]
-            return _VPS_PILL.get(state, ("VPS", "muted"))
+            return self._vps_pill_info(bot["id"])
         if bot["id"] in self.main.bot_hosts:
             try:
                 state, _msg = self.main.bot_state(bot["id"])
@@ -590,12 +612,42 @@ class BotsPage(QWidget):
                 return "Actif", "ok"
             if state == "starting":
                 return "Démarrage…", "accent"
+            if state == "reconnecting":
+                return "Reconnexion…", "accent"
             if state == "error":
                 return "Erreur", "err"
             return ("Arrêté", "muted") if has_token else ("Jeton manquant", "warn")
         if not has_token:
             return "Jeton manquant", "warn"
         return "Arrêté", "muted"
+
+    def _vps_discord(self, bot_id: int) -> dict[str, Any]:
+        data = self.main.bot_remote_discord.get(bot_id)
+        return data if isinstance(data, dict) else {}
+
+    def _vps_pill_info(self, bot_id: int) -> tuple[str, str]:
+        """Pastille de la liste : état réel de connexion Discord, avec repli sur l'état systemd."""
+        state = (self.main.bot_remote.get(bot_id) or ("", ""))[0]
+        if state in ("not_installed", "unknown", ""):
+            return _VPS_PILL.get(state, ("VPS", "muted"))
+        dstate = str(self._vps_discord(bot_id).get("state") or "")
+        if dstate == "connected":
+            return "VPS connecté", "ok"
+        if dstate == "connecting":
+            return "VPS connexion…", "accent"
+        if dstate == "reconnecting":
+            return "VPS reconnexion…", "warn"
+        if dstate == "error":
+            return "VPS erreur Discord", "err"
+        if dstate == "disconnected":
+            if state == "stopped":
+                return _VPS_PILL["stopped"]
+            if state == "error":
+                return _VPS_PILL["error"]
+            return "VPS déconnecté", "warn"
+        if dstate == "unknown" and state == "running":
+            return "VPS actif · Discord ?", "warn"
+        return _VPS_PILL.get(state, ("VPS", "muted"))
 
     def _subtitle(self, bot: dict[str, Any]) -> str:
         if bot.get("username"):
@@ -987,6 +1039,12 @@ class BotsPage(QWidget):
                     text = "Aucun jeton enregistré : ajoutez un jeton pour pouvoir installer ce bot sur le VPS."
                 elif rem and rem[1]:
                     text = rem[1]
+                    disc = self._vps_discord(bot["id"])
+                    dstate = str(disc.get("state") or "")
+                    dmsg = str(disc.get("message") or "").strip()
+                    if (rem[0] in ("running", "starting", "stopped", "error") and dmsg
+                            and not (rem[0] == "stopped" and dstate == "disconnected")):
+                        text = f"{text} — {dmsg}"
                 else:
                     text = "Hébergement VPS : installez le bot sur votre VPS pour qu'il tourne même quand ce PC est éteint."
             elif in_hosts and message:
@@ -1020,7 +1078,7 @@ class BotsPage(QWidget):
             gb.setToolTip("" if has_token else "Ajoutez d'abord un jeton de bot.")
 
     def _fill_exec(self, lay: QHBoxLayout, bot: dict[str, Any], state: str, has_token: bool, in_hosts: bool) -> None:
-        active = in_hosts and state in ("running", "starting")
+        active = in_hosts and state in ("running", "starting", "reconnecting")
         if active:
             lay.addWidget(btn("Arrêter le bot", "stop", "danger", on_click=lambda: self._stop_bot(bot)))
         else:
@@ -1072,18 +1130,42 @@ class BotsPage(QWidget):
             extra.addWidget(prog)
             self._d_state["vps_progress"] = prog  # type: ignore[index]
         elif rem_state in ("running", "starting", "stopped", "error"):
-            text = rem_msg or _VPS_TEXT.get(rem_state, "")
+            disc = self._vps_discord(bot_id)
+            dstate = str(disc.get("state") or "unknown")
+            if dstate not in _VPS_DISCORD_PILL:
+                dstate = "unknown"
+            box = QFrame()
+            box.setObjectName("inset")
+            box_lay = QVBoxLayout(box)
+            box_lay.setContentsMargins(12, 9, 12, 9)
+            box_lay.setSpacing(7)
+            # Ligne 1 : état du service systemd (avec l'éventuel rappel de mise à jour de la configuration).
+            svc_pill = _VPS_SERVICE_PILL.get(rem_state, ("Service : " + _VPS_TEXT.get(rem_state, rem_state), "muted"))
+            svc_text = rem_msg or _VPS_TEXT.get(rem_state, "")
             meta = vps_core.bot_meta(bot)
             try:
                 stale = bool(meta.get("vps_config_hash")) and meta.get("vps_config_hash") != vps_core.current_fingerprint(self.ctx, bot)
             except Exception:
                 stale = False
             if stale:
-                text = (text + " " if text else "") + (
+                svc_text = (svc_text + " " if svc_text else "") + (
                     "La configuration du serveur ou le jeton a changé depuis la dernière installation : "
                     "cliquez sur « Mettre à jour sur le VPS » pour l'appliquer."
                 )
-            extra.addWidget(small(text, wrap=True))
+            svc_row = QHBoxLayout()
+            svc_row.setSpacing(8)
+            svc_row.addWidget(Pill(svc_pill[0], svc_pill[1], "server"), 0, Qt.AlignmentFlag.AlignTop)
+            svc_row.addWidget(small(svc_text, wrap=True), 1)
+            box_lay.addLayout(svc_row)
+            # Ligne 2 : état réel de la connexion à la passerelle Discord (écrit par le bot sur le VPS).
+            disc_pill = _VPS_DISCORD_PILL[dstate]
+            disc_text = str(disc.get("message") or "") or _VPS_DISCORD_TEXT.get(dstate, "")
+            disc_row = QHBoxLayout()
+            disc_row.setSpacing(8)
+            disc_row.addWidget(Pill(disc_pill[0], disc_pill[1], "bot"), 0, Qt.AlignmentFlag.AlignTop)
+            disc_row.addWidget(small(disc_text, wrap=True), 1)
+            box_lay.addLayout(disc_row)
+            extra.addWidget(box)
         elif rem_state == "not_installed":
             extra.addWidget(small("Le bot n'est pas encore installé sur ce VPS : cliquez sur « Installer sur le VPS ».", wrap=True))
         elif rem_state == "unknown":
@@ -1163,7 +1245,9 @@ class BotsPage(QWidget):
         data = res if isinstance(res, dict) else {}
         for bid, st in data.items():
             if isinstance(st, dict):
-                self.main.set_bot_remote_state(int(bid), st.get("state") or "unknown", st.get("message") or "", notify=False)
+                self.main.set_bot_remote_state(int(bid), st.get("state") or "unknown", st.get("message") or "",
+                                               discord=st.get("discord") if isinstance(st.get("discord"), dict) else {},
+                                               notify=False)
         self.main.refresh_status_pills()
         self._rebuild_list()
         if self._selected_id is not None:
@@ -1211,7 +1295,7 @@ class BotsPage(QWidget):
                     state, _m = self.main.bot_state(bot_id)
                 except Exception:
                     state = "stopped"
-                if state in ("running", "starting"):
+                if state in ("running", "starting", "reconnecting"):
                     self.main.stop_bot(bot_id)
             vps_core.update_bot_meta(self.ctx.db, bot_id, host="vps")
             self.ctx.log("bot", "Hébergement du bot : VPS", bot["name"], "info")
@@ -1271,7 +1355,8 @@ class BotsPage(QWidget):
                          {"vps": cfg.label, "etat": state})
             self.main.toast(f"Bot « {bot['name']} » installé sur le VPS ({_VPS_TEXT.get(state, state)}).",
                             "success" if state == "running" else "info")
-            self.main.set_bot_remote_state(bot_id, state, data.get("message") or "")
+            self.main.set_bot_remote_state(bot_id, state, data.get("message") or "",
+                                           discord=data.get("discord") if isinstance(data.get("discord"), dict) else {})
 
         def _failed(msg: str) -> None:
             self._vps_busy.pop(bot_id, None)
@@ -1316,7 +1401,7 @@ class BotsPage(QWidget):
                 vps_core.update_bot_meta(self.ctx.db, bot_id, vps_config_hash=None, vps_installed_at=None)
                 self.ctx.log("vps", "Bot désinstallé du VPS", bot["name"], "success", {"vps": cfg.label})
                 self.main.toast(f"Bot « {bot['name']} » désinstallé du VPS.", "success")
-                self.main.set_bot_remote_state(bot_id, "not_installed", "Non installé sur le VPS")
+                self.main.set_bot_remote_state(bot_id, "not_installed", "Non installé sur le VPS", discord={})
                 return
             logs = str(data.get("logs") or "")
             ok = (action == "start" and state in ("running", "starting")) or (action == "stop" and state in ("stopped", "not_installed"))
@@ -1327,7 +1412,8 @@ class BotsPage(QWidget):
                 self.main.toast(f"Le bot ne s'est pas connecté : {message or state}. Voir le journal du bot.", "warning")
             else:
                 self.main.toast(f"{label_action} : {bot['name']} — {message or _VPS_TEXT.get(state, state)}.", "success" if ok else "info")
-            self.main.set_bot_remote_state(bot_id, state, message)
+            self.main.set_bot_remote_state(bot_id, state, message,
+                                           discord=data.get("discord") if isinstance(data.get("discord"), dict) else {})
 
         def _failed(msg: str) -> None:
             self._vps_busy.pop(bot_id, None)
@@ -1593,7 +1679,7 @@ class BotsPage(QWidget):
     # --- suppression
     def _delete_bot(self, bot: dict[str, Any]) -> None:
         bot_id = bot["id"]
-        running = bot_id in self.main.bot_hosts and self.main.bot_state(bot_id)[0] in ("running", "starting")
+        running = bot_id in self.main.bot_hosts and self.main.bot_state(bot_id)[0] in ("running", "starting", "reconnecting")
         mode = vps_core.bot_host_mode(bot)
         cfg = vps_core.load_config(self.ctx)
         vps_on = mode == "vps" and vps_core.is_configured(cfg) and not self._vps_busy.get(bot_id)
@@ -1627,7 +1713,7 @@ class BotsPage(QWidget):
 
     def _delete_bot_local(self, bot: dict[str, Any], vps_result: bool | None) -> None:
         bot_id = bot["id"]
-        running = bot_id in self.main.bot_hosts and self.main.bot_state(bot_id)[0] in ("running", "starting")
+        running = bot_id in self.main.bot_hosts and self.main.bot_state(bot_id)[0] in ("running", "starting", "reconnecting")
         if running:
             try:
                 self.main.stop_bot(bot_id)

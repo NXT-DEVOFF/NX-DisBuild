@@ -5,10 +5,13 @@ Lit `config.json` (configuration exportée par NX-DisBuild, avec le jeton du bot
 tickets, avertissements, sanctions et opérations dans `state.db` (SQLite local).
 Le comportement du bot est identique à celui lancé depuis NX-DisBuild sur un PC : même moteur
 (nx_discord.runtime) : tickets, bienvenue, messages automatiques, auto-modération, journaux.
+Il écrit aussi `status.json` (état du service et état réel de connexion à Discord, avec un battement
+de cœur toutes les 5 secondes) : NX-DisBuild le lit par SSH pour afficher l'état de connexion du bot.
 """
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sqlite3
 import sys
@@ -20,6 +23,8 @@ from typing import Any
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "config.json"
 STATE_PATH = BASE / "state.db"
+STATUS_PATH = BASE / "status.json"
+STATUS_HEARTBEAT_SECONDS = 5.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tickets (
@@ -44,6 +49,33 @@ CREATE TABLE IF NOT EXISTS operations (
 
 def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def status_payload(host: Any, bot_id: int, bot_name: str) -> dict[str, Any]:
+    """Instantané de l'état du bot : service et état réel de la connexion à la passerelle Discord."""
+    return {
+        "bot_id": int(bot_id or 0),
+        "bot_name": str(bot_name or ""),
+        "state": str(getattr(host, "state", "") or ""),
+        "message": str(getattr(host, "state_message", "") or ""),
+        "connection": str(getattr(host, "connection", "disconnected") or "disconnected"),
+        "connected": bool(getattr(host, "connected", False)),
+        "user": str(getattr(host, "discord_user", "") or ""),
+        "pid": os.getpid(),
+        "updated_at": time.time(),
+    }
+
+
+def write_status(payload: dict[str, Any], path: str | Path = STATUS_PATH) -> None:
+    """Écrit status.json atomiquement (lecture sûre par NX-DisBuild via SSH)."""
+    target = Path(path)
+    tmp = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except Exception:
+        pass
+    os.replace(tmp, target)
 
 
 class RemoteStore:
@@ -220,14 +252,29 @@ def main() -> int:
         return 2
 
     store = RemoteStore(config)
+    status_lock = threading.Lock()
+    status_ref: dict[str, Any] = {}
+
+    def _write_status() -> None:
+        host_obj = status_ref.get("host")
+        if host_obj is None:
+            return
+        try:
+            payload = status_payload(host_obj, bot_id, bot_name)
+            with status_lock:
+                write_status(payload)
+        except Exception:
+            pass
 
     def _on_state(_bot_id: int, state: str, message: str) -> None:
         print(f"[ETAT] {state} - {message}", flush=True)
+        _write_status()
 
     def _on_log(_bot_id: int, level: str, message: str) -> None:
         print(f"[{str(level).upper()}] {message}", flush=True)
 
     host = BotHost(bot_id, bot_name, token, store, on_state=_on_state, on_log=_on_log, on_event=lambda _topic: None)
+    status_ref["host"] = host
     stop = threading.Event()
 
     def _handle_signal(_signum: int, _frame: Any) -> None:
@@ -238,9 +285,14 @@ def main() -> int:
 
     print(f"NX-DisBuild - démarrage du bot « {bot_name} » (id {bot_id})…", flush=True)
     host.start()
+    _write_status()
     exit_code = 0
+    last_heartbeat = time.monotonic()
     try:
         while not stop.wait(1.0):
+            if time.monotonic() - last_heartbeat >= STATUS_HEARTBEAT_SECONDS:
+                last_heartbeat = time.monotonic()
+                _write_status()
             if not host.is_running():
                 # Thread arrêté : erreur définitive (jeton refusé…) → code 0, service arrêté proprement ;
                 # erreur passagère (réseau, Discord indisponible) ou arrêt inattendu → code 1, systemd relance.
@@ -249,6 +301,7 @@ def main() -> int:
                 break
     finally:
         host.stop()
+        _write_status()
         store.close()
         print("NX-DisBuild - bot arrêté.", flush=True)
     return exit_code

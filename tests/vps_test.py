@@ -61,6 +61,9 @@ class MockVps:
         self.has_python = True
         self.os_name = "Mock Linux 1.0"
         self.log_lines = ["ligne de journal 1", "ligne de journal 2"]
+        # Contenu simulé de status.json écrit par le bot sur le VPS (None = absent).
+        self.status_payload: dict | None = None
+        self.status_age = 2
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -225,12 +228,12 @@ class MockVps:
             if self.state == "not_installed":
                 return 2, "NX_ERR:Le bot n'est pas installé sur ce VPS. Cliquez d'abord sur « Installer sur le VPS »."
             self.state = "active"
-            return 0, "NX_STATE=active\n"
+            return 0, self._status_text("active")
         if 'systemctl stop "$SVC"' in cmd:
             if self.state == "not_installed":
                 return 2, "NX_ERR:Le bot n'est pas installé sur ce VPS. Cliquez d'abord sur « Installer sur le VPS »."
             self.state = "inactive"
-            return 0, "NX_STATE=inactive\n"
+            return 0, self._status_text("inactive")
         if "journalctl -u \"$SVC\"" in cmd and "NX_ENABLED=" not in cmd:
             if self.state == "not_installed":
                 return 2, "NX_ERR:Le bot n'est pas installé sur ce VPS.\n"
@@ -238,8 +241,20 @@ class MockVps:
         if "NX_ENABLED=" in cmd:
             if self.state == "not_installed" or "nxdisbuild-bot-1.service" not in cmd:
                 return 0, "NX_STATE=not_installed\n"
-            return 0, f"NX_STATE={self.state}\nNX_ENABLED=enabled\nNX_SINCE=Mon 2026-12-29 10:00:00 UTC\n"
+            return 0, self._status_text(self.state)
         return 0, ""
+
+    def _status_text(self, state):
+        out = f"NX_STATE={state}\n"
+        if state == "not_installed":
+            return out
+        out += "NX_ENABLED=enabled\nNX_SINCE=Mon 2026-12-29 10:00:00 UTC\n"
+        if self.status_payload is not None:
+            payload = dict(self.status_payload)
+            payload["updated_at"] = time.time() - float(self.status_age)
+            out += (f"NX_NOW={int(time.time())}\nNX_STATUS_BEGIN\n"
+                    f"{json.dumps(payload, ensure_ascii=False)}\nNX_STATUS_END\n")
+        return out
 
 
 def _check(cond, msg=""):
@@ -318,8 +333,12 @@ def main() -> int:
                and "systemctl restart" in script and "chmod 600" in script, "script d'installation incomplet")
         sh = shutil.which("sh") or shutil.which("bash")
         if sh:
-            p = subprocess.run([sh, "-n"], input=script.encode("utf-8"), capture_output=True)
-            _check(p.returncode == 0, "syntaxe du script d'installation invalide : " + p.stderr.decode("utf-8", "replace"))
+            for label, text in (("installation", script),
+                                ("statut", vps._status_script(bot_id)),
+                                ("démarrage", vps._simple_action_script(bot_id, "start")),
+                                ("arrêt", vps._simple_action_script(bot_id, "stop"))):
+                p = subprocess.run([sh, "-n"], input=text.encode("utf-8"), capture_output=True)
+                _check(p.returncode == 0, f"syntaxe du script ({label}) invalide : " + p.stderr.decode("utf-8", "replace"))
         print(f"[4] bundle ({len(bundle)} fichiers) et script d'installation : OK")
 
         # --- Bot autonome hors ligne : magasin local + configuration lue par le moteur runtime
@@ -356,6 +375,46 @@ def main() -> int:
         _check(store.add_sanction(sid, "111", "42", "Membre", "warn", "Mot interdit : test", 0, "Auto-modération", source="automod") > 0)
         _check(store.add_operation("bot", "Test", "cible", "success", {"a": 1}) > 0)
         store.close()
+        # État écrit par le bot sur le VPS : status.json (sans jeton)
+        class _FakeHost:
+            state = "running"
+            state_message = "Connecté en tant que botvps#1234"
+            connection = "connected"
+            connected = True
+            discord_user = "botvps#1234"
+        payload = mod.status_payload(_FakeHost(), bot_id, "Bot VPS test")
+        _check(payload["connection"] == "connected" and payload["connected"] is True
+               and payload["user"] == "botvps#1234" and payload["updated_at"] > 0, payload)
+        _check("x" * 59 not in json.dumps(payload), "jeton présent dans status.json")
+        status_file = os.path.join(app_dir, "status.json")
+        mod.write_status(payload, status_file)
+        with open(status_file, encoding="utf-8") as fh:
+            written = json.load(fh)
+        _check(written["state"] == "running" and written["user"] == "botvps#1234", written)
+        # Transitions de connexion Discord du moteur (on_ready / on_disconnect / on_resumed)
+        import asyncio
+        import types
+        fake = types.SimpleNamespace(host=rt.BotHost(999, "Bot test", "x", None), _ready_logged=True,
+                                     user="Bot#1234", latency=0.04)
+        _check(fake.host.connection == "disconnected" and not fake.host.connected, fake.host.__dict__)
+        asyncio.run(rt.RuntimeClient.on_ready(fake))
+        _check(fake.host.connection == "connected" and fake.host.connected and fake.host.discord_user == "Bot#1234"
+               and fake.host.state == "running", fake.host.__dict__)
+        asyncio.run(rt.RuntimeClient.on_disconnect(fake))
+        _check(fake.host.connection == "reconnecting" and not fake.host.connected and fake.host.state == "reconnecting"
+               and fake.host.discord_user == "Bot#1234", fake.host.__dict__)
+        asyncio.run(rt.RuntimeClient.on_resumed(fake))
+        _check(fake.host.connection == "connected" and fake.host.state == "running", fake.host.__dict__)
+        fake.host._closing = True
+        asyncio.run(rt.RuntimeClient.on_disconnect(fake))
+        _check(fake.host.connection == "connected", "déconnexion pendant l'arrêt ignorée")
+        fake.host._closing = False
+        fake.host._set_connection("error")
+        _check(fake.host.connection == "error" and not fake.host.connected and fake.host.discord_user == "",
+               fake.host.__dict__)
+        fake.host._set_connection("reconnecting")
+        fake.host._set_connection("disconnected")
+        _check(fake.host.discord_user == "", fake.host.__dict__)
         _check(vps.current_fingerprint(ctx, bot) == fp1)
         ctx.vault.set_secret(token_ref, "y" * 59)
         _check(vps.current_fingerprint(ctx, bot) != fp1, "l'empreinte ne change pas avec le jeton")
@@ -366,13 +425,59 @@ def main() -> int:
         _check(vps.current_fingerprint(ctx, bot) != fp1, "l'empreinte ne change pas avec la configuration")
         print("[5] bot autonome hors ligne (magasin + moteur) : OK")
 
-        # --- Analyse des états
+        # --- Analyse des états (service systemd + état réel de connexion Discord)
         _check(vps._parse_status("NX_STATE=active\nNX_ENABLED=enabled\n")["state"] == "running")
         _check(vps._parse_status("NX_STATE=failed\n")["state"] == "error")
         _check(vps._parse_status("NX_STATE=activating\n")["state"] == "starting")
         _check(vps._parse_status("NX_STATE=inactive\n")["state"] == "stopped")
         _check(vps._parse_status("NX_STATE=not_installed\n")["state"] == "not_installed")
         _check(vps._parse_status("NX_PRIV=no\n")["state"] == "unknown")
+
+        def _status_out(state, payload=None, now=1000):
+            out = f"NX_STATE={state}\nNX_ENABLED=enabled\n"
+            if payload is not None:
+                out += f"NX_NOW={now}\nNX_STATUS_BEGIN\n{json.dumps(payload)}\nNX_STATUS_END\n"
+            return out
+
+        connected_payload = {"state": "running", "message": "Connecté en tant que bot#1", "connection": "connected",
+                             "connected": True, "user": "bot#1", "updated_at": 995}
+        st = vps._parse_status(_status_out("active"))
+        _check(st["state"] == "running" and st["discord"]["state"] == "unknown"
+               and "mettez à jour" in st["discord"]["message"], st)
+        st = vps._parse_status(_status_out("active", connected_payload))
+        _check(st["discord"]["state"] == "connected" and st["discord"]["connected"] is True
+               and st["discord"]["user"] == "bot#1" and "bot#1" in st["discord"]["message"], st)
+        st = vps._parse_status(_status_out("active", {**connected_payload, "connection": "reconnecting", "connected": False}))
+        _check(st["discord"]["state"] == "reconnecting" and st["discord"]["connected"] is False, st)
+        st = vps._parse_status(_status_out("active", {**connected_payload, "connection": "connecting", "connected": False}))
+        _check(st["discord"]["state"] == "connecting" and st["discord"]["connected"] is False, st)
+        st = vps._parse_status(_status_out("active", connected_payload, now=2000))
+        _check(st["state"] == "running" and st["discord"]["state"] == "unknown" and st["discord"]["stale"] is True, st)
+        st = vps._parse_status(_status_out("active", {**connected_payload, "connection": "error", "connected": False,
+                                                     "message": "Jeton de bot invalide."}))
+        _check(st["discord"]["state"] == "error" and "invalide" in st["discord"]["message"], st)
+        st = vps._parse_status(_status_out("inactive", {**connected_payload, "connection": "error", "connected": False,
+                                                        "message": "Jeton de bot invalide."}))
+        _check(st["state"] == "stopped" and st["discord"]["state"] == "error"
+               and "invalide" in st["discord"]["message"], st)
+        st = vps._parse_status(_status_out("inactive", connected_payload))
+        _check(st["state"] == "stopped" and st["discord"]["state"] == "disconnected", st)
+        st = vps._parse_status(_status_out("failed", connected_payload))
+        _check(st["state"] == "error" and st["discord"]["state"] == "error", st)
+        st = vps._parse_status(_status_out("activating", connected_payload))
+        _check(st["state"] == "starting" and st["discord"]["state"] == "connecting", st)
+        # Ancien status.json d'arrêt ou d'erreur encore frais alors que le service vient de redémarrer → connexion en cours
+        old_stop = {"state": "stopped", "connection": "disconnected", "connected": False, "updated_at": 995}
+        st = vps._parse_status(_status_out("active", old_stop))
+        _check(st["state"] == "running" and st["discord"]["state"] == "connecting", st)
+        old_error = {"state": "error", "connection": "error", "connected": False,
+                     "message": "Jeton de bot invalide.", "updated_at": 995}
+        st = vps._parse_status(_status_out("active", old_error))
+        _check(st["discord"]["state"] == "connecting", st)
+        st = vps._parse_status("NX_STATE=active\nNX_NOW=1000\nNX_STATUS_BEGIN\n{invalide\nNX_STATUS_END\n")
+        _check(st["discord"]["state"] == "unknown" and "illisible" in st["discord"]["message"], st)
+        st = vps._parse_status("NX_STATE=active\nNX_NOW=1000\nNX_STATUS_BEGIN\n\nNX_STATUS_END\n")
+        _check(st["discord"]["state"] == "unknown" and "illisible" in st["discord"]["message"], st)
 
         # --- Transport SSH complet contre le faux VPS
         server = MockVps()
@@ -411,10 +516,32 @@ def main() -> int:
 
             sts = vps.status_many(cfg, [bot_id, 99])
             _check(sts[bot_id]["state"] == "running" and sts[99]["state"] == "not_installed", sts)
+            _check(sts[bot_id]["discord"]["state"] == "unknown", sts[bot_id])
+            # État réel de connexion Discord lu depuis status.json
+            server.status_payload = {"state": "running", "connection": "connected", "connected": True,
+                                     "user": "botvps#1234", "message": "Connecté en tant que botvps#1234"}
+            server.status_age = 2
+            st = vps.bot_status(cfg, bot_id)
+            _check(st["state"] == "running" and st["discord"]["state"] == "connected"
+                   and st["discord"]["connected"] is True and st["discord"]["user"] == "botvps#1234", st)
+            sts = vps.status_many(cfg, [bot_id])
+            _check(sts[bot_id]["discord"]["state"] == "connected", sts)
+            server.status_age = 120
+            st = vps.bot_status(cfg, bot_id)
+            _check(st["state"] == "running" and st["discord"]["state"] == "unknown"
+                   and st["discord"]["stale"] is True, st)
+            server.status_age = 2
+            server.status_payload = {"state": "reconnecting", "connection": "reconnecting", "connected": False,
+                                     "user": "botvps#1234",
+                                     "message": "Déconnexion de la passerelle Discord, tentative de reconnexion…"}
+            st = vps.bot_status(cfg, bot_id)
+            _check(st["state"] == "running" and st["discord"]["state"] == "reconnecting", st)
             res = vps.bot_action(cfg, bot_id, "stop")
-            _check(res["state"] == "stopped", res)
+            _check(res["state"] == "stopped" and res["discord"]["state"] == "disconnected", res)
+            server.status_payload = {"state": "running", "connection": "connected", "connected": True,
+                                     "user": "botvps#1234", "message": "Connecté en tant que botvps#1234"}
             res = vps.bot_action(cfg, bot_id, "start")
-            _check(res["state"] == "running", res)
+            _check(res["state"] == "running" and res["discord"]["state"] == "connected", res)
             logs = vps.fetch_logs(cfg, bot_id)
             _check("ligne de journal 1" in logs and "ligne de journal 2" in logs, logs)
             # Annulation pendant l'installation
@@ -446,9 +573,11 @@ def main() -> int:
             except vps.VpsError as exc:
                 _check("pas installé" in str(exc) or "échoué" in str(exc), str(exc))
             server.state = "failed"
-            _check(vps.bot_status(cfg, bot_id)["state"] == "error")
+            st_failed = vps.bot_status(cfg, bot_id)
+            _check(st_failed["state"] == "error" and st_failed["discord"]["state"] == "error", st_failed)
             server.state = "inactive"
-            _check(vps.bot_status(cfg, bot_id)["state"] == "stopped")
+            st_inactive = vps.bot_status(cfg, bot_id)
+            _check(st_inactive["state"] == "stopped" and st_inactive["discord"]["state"] == "disconnected", st_inactive)
             # Hôte injoignable / port fermé
             closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             closed.bind(("127.0.0.1", 0))
@@ -460,7 +589,7 @@ def main() -> int:
                 raise AssertionError("port fermé accepté")
             except vps.VpsError as exc:
                 _check("refusée" in str(exc).lower() or "joindre" in str(exc).lower() or "répond" in str(exc), str(exc))
-            print("[7] statut, start/stop, journal, échecs et désinstallation : OK")
+            print("[7] statut (service + connexion Discord), start/stop, journal, échecs et désinstallation : OK")
         finally:
             server.close()
         _check(ctx.vault.get_secret("vps_password") == "secret-vps")

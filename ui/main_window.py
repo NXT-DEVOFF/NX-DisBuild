@@ -80,6 +80,8 @@ class MainWindow(QMainWindow):
         self.bot_hosts: dict[int, Any] = {}
         # Dernier état connu des bots hébergés sur un VPS : bot_id → (state, message).
         self.bot_remote: dict[int, tuple[str, str]] = {}
+        # État réel de connexion Discord des bots hébergés sur un VPS : bot_id → {state, connected, user, message, …}.
+        self.bot_remote_discord: dict[int, dict[str, Any]] = {}
         self.bot_logs: dict[int, list[tuple[str, str]]] = {}
         self._active_toasts: list[Any] = []
 
@@ -371,7 +373,7 @@ class MainWindow(QMainWindow):
 
     def refresh_status_pills(self) -> None:
         has_key = self.ctx.has_nvidia_key()
-        running = sum(1 for h in self.bot_hosts.values() if getattr(h, "state", "") in ("running", "starting"))
+        running = sum(1 for h in self.bot_hosts.values() if getattr(h, "state", "") in ("running", "starting", "reconnecting"))
         for bid, (rstate, _rmsg) in self.bot_remote.items():
             if rstate not in ("running", "starting"):
                 continue
@@ -381,6 +383,10 @@ class MainWindow(QMainWindow):
             except (TypeError, ValueError):
                 meta = {}
             if isinstance(meta, dict) and meta.get("host") == "vps":
+                # Un bot dont la passerelle Discord est déconnectée ou en erreur n'est pas compté comme actif.
+                discord = self.bot_remote_discord.get(bid) or {}
+                if str(discord.get("state") or "") in ("disconnected", "error"):
+                    continue
                 running += 1
         if has_key:
             self.top_ai_pill.set("NVIDIA prêt", "ok", "sparkles")
@@ -453,9 +459,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def set_bot_remote_state(self, bot_id: int, state: str, message: str = "", *, notify: bool = True) -> None:
-        """Mémorise l'état d'un bot hébergé sur un VPS (affiché dans les pastilles et la liste)."""
+    def set_bot_remote_state(self, bot_id: int, state: str, message: str = "", *, discord: dict[str, Any] | None = None,
+                             notify: bool = True) -> None:
+        """Mémorise l'état d'un bot hébergé sur un VPS : service systemd et connexion Discord réelle."""
         self.bot_remote[int(bot_id)] = (str(state or "unknown"), str(message or ""))
+        self.bot_remote_discord[int(bot_id)] = dict(discord) if isinstance(discord, dict) else {}
         if not notify:
             return
         self.refresh_status_pills()
@@ -467,6 +475,7 @@ class MainWindow(QMainWindow):
                 pass
 
     def clear_bot_remote_state(self, bot_id: int) -> None:
+        self.bot_remote_discord.pop(int(bot_id), None)
         if self.bot_remote.pop(int(bot_id), None) is not None:
             self.refresh_status_pills()
 

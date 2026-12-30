@@ -83,6 +83,7 @@ class RuntimeClient(discord.Client):
         self.add_view(TicketControlView(self))
 
     async def on_ready(self) -> None:
+        self.host._set_connection("connected", str(self.user) if self.user else None)
         self.host._set_state("running", f"Connecté en tant que {self.user}")
         if not self._ready_logged:
             self._ready_logged = True
@@ -92,8 +93,18 @@ class RuntimeClient(discord.Client):
             self.host._log("info", "Connexion Discord rétablie.")
 
     async def on_disconnect(self) -> None:
+        if self.host._closing or self.host.connection == "reconnecting":
+            return
+        self.host._set_connection("reconnecting")
+        self.host._set_state("reconnecting", "Déconnexion de la passerelle Discord, tentative de reconnexion…")
         if self._ready_logged:
             self.host._log("warn", "Déconnexion de la passerelle Discord, tentative de reconnexion…")
+
+    async def on_resumed(self) -> None:
+        self.host._set_connection("connected", str(self.user) if self.user else None)
+        self.host._set_state("running", f"Connecté en tant que {self.user}")
+        if self._ready_logged:
+            self.host._log("info", "Connexion Discord rétablie.")
 
     # -------------------------------------------------------------- utilitaires
     def _guild_config(self, guild_id: int | str) -> dict[str, Any] | None:
@@ -479,6 +490,11 @@ class BotHost:
         self.on_event = on_event
         self.state = "stopped"
         self.state_message = "Arrêté"
+        # État réel de la passerelle Discord : connected, connecting, reconnecting, disconnected, error.
+        self.connection = "disconnected"
+        self.connected = False
+        self.discord_user = ""
+        self._closing = False
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._client: RuntimeClient | None = None
@@ -486,6 +502,14 @@ class BotHost:
         self._ready = threading.Event()
 
     # ------------------------------------------------------------ notifications
+    def _set_connection(self, connection: str, user: str | None = None) -> None:
+        self.connection = connection
+        self.connected = connection == "connected"
+        if user is not None:
+            self.discord_user = str(user or "")
+        elif connection in ("connecting", "disconnected", "error"):
+            self.discord_user = ""
+
     def _set_state(self, state: str, message: str) -> None:
         self.state = state
         self.state_message = message
@@ -527,10 +551,13 @@ class BotHost:
             try:
                 token = clean_token(self.token)
             except DiscordError as err:
+                self._set_connection("error")
                 self._set_state("error", err.message)
                 self._log("error", err.message)
                 return
+            self._closing = False
             self._ready.clear()
+            self._set_connection("connecting")
             self._set_state("starting", "Connexion à Discord…")
             self._log("info", "Démarrage du bot…")
             self._thread = threading.Thread(target=self._run, args=(token,), name=f"nxbot-{self.bot_id}", daemon=True)
@@ -549,6 +576,7 @@ class BotHost:
             pass
         except Exception as exc:
             err = translate_error(exc)
+            self._set_connection("error")
             self._set_state("error", err.message)
             self._log("error", err.message)
             self._op("Échec de connexion", self.name, "error", {"erreur": err.message})
@@ -568,10 +596,12 @@ class BotHost:
             self._client = None
             self._loop = None
             if self.state != "error":
+                self._set_connection("disconnected")
                 self._set_state("stopped", "Arrêté")
             self._log("info", "Bot arrêté.")
 
     def stop(self, timeout: float = 12.0) -> None:
+        self._closing = True
         client = self._client
         loop = self._loop
         self._ready.wait(timeout=5)

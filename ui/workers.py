@@ -245,7 +245,7 @@ def vps_test_task(cfg: Any) -> dict[str, Any]:
 
 
 def vps_status_task(cfg: Any, bot_ids: list[int]) -> dict[int, dict[str, Any]]:
-    """État des services des bots sur le VPS (une seule connexion SSH)."""
+    """État des services et de la connexion Discord des bots sur le VPS (une seule connexion SSH)."""
     from core import vps
     return vps.status_many(cfg, list(bot_ids))
 

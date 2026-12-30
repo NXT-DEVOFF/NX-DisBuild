@@ -6,6 +6,8 @@
 - Déploiement : le bot autonome (même moteur que sur ce PC), sa configuration (config.json) et la
   bibliothèque discord.py sont installés dans /opt/nxdisbuild, puis lancés par un service systemd
   `nxdisbuild-bot-<id>.service` : le bot tourne alors même quand ce PC est éteint.
+- État réel : le bot écrit `status.json` dans son dossier distant (état du service systemd et état de
+  connexion à la passerelle Discord). Le statut affiché combine `systemctl is-active` et ce fichier.
 """
 from __future__ import annotations
 
@@ -599,38 +601,176 @@ def test_connection(cfg: VpsConfig) -> dict[str, Any]:
     }
 
 
+# Un fichier status.json plus vieux que ce délai est considéré comme figé (le bot ne signale plus son état).
+STATUS_STALE_SECONDS = 30
+_DISCORD_CONNECTIONS = ("connected", "connecting", "reconnecting", "disconnected", "error")
+_DISCORD_CONNECTION_LABELS = {
+    "connected": "connecté", "connecting": "connexion en cours", "reconnecting": "reconnexion en cours",
+    "disconnected": "déconnecté", "error": "erreur", "unknown": "inconnu",
+}
+
+
+# Lecture de status.json sur le VPS (état réel écrit par le bot) : bloc commun au statut et aux actions.
+_READ_STATUS_SH = (
+    'if [ -f "$APPDIR/status.json" ]; then\n'
+    '  echo "NX_NOW=$(date +%s)"\n'
+    '  echo "NX_STATUS_BEGIN"\n'
+    '  $SUDO cat "$APPDIR/status.json" 2>/dev/null || true\n'
+    '  echo\n'
+    '  echo "NX_STATUS_END"\n'
+    'fi\n'
+)
+
+
 def _status_script(bot_id: int) -> str:
     svc = service_name(bot_id)
+    appdir = bot_dir(bot_id)
     return (
         _SUDO_PREAMBLE
         + f"SVC={_sq(svc)}\n"
         + 'UNIT="/etc/systemd/system/$SVC"\n'
+        + f"APPDIR={_sq(appdir)}\n"
         + 'if [ ! -f "$UNIT" ]; then echo "NX_STATE=not_installed"; exit 0; fi\n'
         + 'echo "NX_STATE=$($SUDO systemctl is-active "$SVC" 2>/dev/null || true)"\n'
         + 'echo "NX_ENABLED=$($SUDO systemctl is-enabled "$SVC" 2>/dev/null || true)"\n'
         + 'echo "NX_SINCE=$($SUDO systemctl show -p ActiveEnterTimestamp --value "$SVC" 2>/dev/null || true)"\n'
+        + _READ_STATUS_SH
     )
+
+
+def _extract_remote_status(out: str) -> tuple[dict[str, Any] | None, int, bool]:
+    """Extrait status.json (écrit par le bot sur le VPS), l'heure du VPS et la présence du bloc."""
+    lines = (out or "").splitlines()
+    begin: int | None = None
+    end: int | None = None
+    for idx, line in enumerate(lines):
+        text = line.strip()
+        if text == "NX_STATUS_BEGIN" and begin is None:
+            begin = idx
+        elif text == "NX_STATUS_END" and begin is not None:
+            end = idx
+            break
+    data = _parse_markers(out)
+    try:
+        now = int(float(data.get("NX_NOW") or 0))
+    except (TypeError, ValueError):
+        now = 0
+    if begin is None or end is None:
+        return None, now, False
+    raw = "\n".join(lines[begin + 1:end]).strip()
+    if not raw:
+        return None, now, True
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        return None, now, True
+    return (payload if isinstance(payload, dict) else None), now, True
+
+
+def _discord_unknown(message: str) -> dict[str, Any]:
+    return {"state": "unknown", "connected": False, "user": "", "message": message, "age": None, "stale": False}
+
+
+def _payload_connection(payload: dict[str, Any]) -> str:
+    conn = str(payload.get("connection") or "").strip().lower()
+    if conn in _DISCORD_CONNECTIONS:
+        return conn
+    state = str(payload.get("state") or "").strip().lower()
+    return {"running": "connected", "starting": "connecting", "error": "error", "stopped": "disconnected"}.get(state, "unknown")
+
+
+def _parse_discord_status(service_state: str, payload: dict[str, Any] | None, now: int, present: bool = False) -> dict[str, Any]:
+    """État réel de connexion Discord : d'après status.json quand le service tourne, sinon selon systemd."""
+    if service_state == "not_installed":
+        return _discord_unknown("Bot non installé sur le VPS.")
+    if service_state == "unknown":
+        return _discord_unknown("État de connexion Discord inconnu.")
+    conn = _payload_connection(payload) if payload else "unknown"
+    user = str((payload or {}).get("user") or "").strip()
+    payload_msg = str((payload or {}).get("message") or "").strip()
+    payload_state = str((payload or {}).get("state") or "").strip().lower()
+    age: int | None = None
+    updated = (payload or {}).get("updated_at")
+    if isinstance(updated, (int, float)) and now:
+        age = max(0, int(now - float(updated)))
+    fresh = age is not None and age <= STATUS_STALE_SECONDS
+    result: dict[str, Any] = {"state": "unknown", "connected": False, "user": user, "age": age,
+                              "stale": not fresh, "message": ""}
+    if service_state == "stopped":
+        if payload and conn == "error":
+            result.update(state="error", message=payload_msg or "Erreur de connexion Discord lors du dernier démarrage.")
+        else:
+            result.update(state="disconnected", message="Non connecté à Discord (service arrêté sur le VPS).")
+        return result
+    if service_state == "error":
+        msg = "Le service est en erreur sur le VPS : le bot n'est pas connecté à Discord."
+        if payload and conn == "error" and payload_msg:
+            msg += f" Dernière erreur : {payload_msg}"
+        result.update(state="error", message=msg)
+        return result
+    if service_state == "starting":
+        result.update(state="connecting", stale=False, message="Connexion à Discord en cours…")
+        return result
+    # Service actif : seul le fichier écrit par le bot donne l'état réel de la passerelle Discord.
+    if payload is None:
+        if present:
+            return _discord_unknown("Fichier d'état du bot illisible : consultez le journal du VPS.")
+        return _discord_unknown(
+            "État de connexion Discord indisponible : le bot ne l'a pas encore signalé. "
+            "Patientez quelques secondes ou mettez à jour le bot sur le VPS."
+        )
+    if not fresh:
+        last = _DISCORD_CONNECTION_LABELS.get(conn, "inconnu")
+        result.update(stale=True,
+                      message=f"Le bot ne signale plus sa connexion Discord (dernier état : {last}). Vérifiez le journal du VPS.")
+        return result
+    result["stale"] = False
+    if payload_state in ("stopped", "error") and conn in ("disconnected", "error"):
+        # Ancien fichier d'un arrêt ou d'une erreur précédente : le service vient de redémarrer, le bot se connecte.
+        result.update(state="connecting", message="Connexion à Discord en cours…")
+    elif conn == "connected":
+        result.update(state="connected", connected=True,
+                      message=f"Connecté à Discord en tant que {user}." if user else "Connecté à Discord.")
+    elif conn == "connecting":
+        result.update(state="connecting", message="Connexion à Discord…")
+    elif conn == "reconnecting":
+        result.update(state="reconnecting", message=payload_msg or "Déconnexion de Discord : tentative de reconnexion…")
+    elif conn == "disconnected":
+        result.update(state="disconnected", message=payload_msg or "Déconnecté de Discord.")
+    elif conn == "error":
+        result.update(state="error", message=payload_msg or "Erreur de connexion Discord.")
+    else:
+        result.update(message="État de connexion Discord inconnu.")
+    return result
 
 
 def _parse_status(out: str) -> dict[str, Any]:
     data = _parse_markers(out)
     if data.get("NX_PRIV") == "no":
-        return {"state": "unknown", "raw": "unknown", "enabled": "", "message": "Accès root ou sudo sans mot de passe nécessaire sur le VPS."}
+        return {
+            "state": "unknown", "raw": "unknown", "enabled": "",
+            "message": "Accès root ou sudo sans mot de passe nécessaire sur le VPS.",
+            "discord": _discord_unknown("Accès root ou sudo nécessaire pour lire l'état de connexion Discord."),
+        }
     raw = data.get("NX_STATE") or "unknown"
     enabled = data.get("NX_ENABLED") or ""
+    payload, now, present = _extract_remote_status(out)
     if raw == "not_installed":
-        return {"state": "not_installed", "raw": raw, "enabled": "", "message": "Non installé sur le VPS"}
-    if raw == "active":
+        base = {"state": "not_installed", "raw": raw, "enabled": "", "message": "Non installé sur le VPS"}
+    elif raw == "active":
         since = (data.get("NX_SINCE") or "").strip()
         message = "Actif sur le VPS" + (f" depuis le {since}" if since else "")
-        return {"state": "running", "raw": raw, "enabled": enabled, "message": message}
-    if raw in ("activating", "reloading"):
-        return {"state": "starting", "raw": raw, "enabled": enabled, "message": "Démarrage sur le VPS…"}
-    if raw == "failed":
-        return {"state": "error", "raw": raw, "enabled": enabled, "message": "Erreur du service sur le VPS (consultez le journal du VPS)."}
-    if raw in ("inactive", "deactivating"):
-        return {"state": "stopped", "raw": raw, "enabled": enabled, "message": "Arrêté sur le VPS"}
-    return {"state": "unknown", "raw": raw, "enabled": enabled, "message": f"État du VPS inconnu ({raw})"}
+        base = {"state": "running", "raw": raw, "enabled": enabled, "message": message}
+    elif raw in ("activating", "reloading"):
+        base = {"state": "starting", "raw": raw, "enabled": enabled, "message": "Démarrage sur le VPS…"}
+    elif raw == "failed":
+        base = {"state": "error", "raw": raw, "enabled": enabled, "message": "Erreur du service sur le VPS (consultez le journal du VPS)."}
+    elif raw in ("inactive", "deactivating"):
+        base = {"state": "stopped", "raw": raw, "enabled": enabled, "message": "Arrêté sur le VPS"}
+    else:
+        base = {"state": "unknown", "raw": raw, "enabled": enabled, "message": f"État du VPS inconnu ({raw})"}
+    base["discord"] = _parse_discord_status(base["state"], payload, now, present)
+    return base
 
 
 def _status_with(remote: RemoteSession, bot_id: int) -> dict[str, Any]:
@@ -656,10 +796,12 @@ def status_many(cfg: VpsConfig, bot_ids: list[int]) -> dict[int, dict[str, Any]]
 
 def _simple_action_script(bot_id: int, verb: str) -> str:
     svc = service_name(bot_id)
+    appdir = bot_dir(bot_id)
     return (
         _SUDO_PREAMBLE
         + f"SVC={_sq(svc)}\n"
         + 'UNIT="/etc/systemd/system/$SVC"\n'
+        + f"APPDIR={_sq(appdir)}\n"
         + 'if [ ! -f "$UNIT" ]; then echo "NX_ERR:Le bot n\'est pas installé sur ce VPS. Cliquez d\'abord sur « Installer sur le VPS »."; exit 2; fi\n'
         + f'if ! $SUDO systemctl {verb} "$SVC" >/dev/null 2>&1; then\n'
         + '  echo "NX_ERR:La commande systemctl a échoué sur le VPS."\n'
@@ -669,6 +811,7 @@ def _simple_action_script(bot_id: int, verb: str) -> str:
         + 'sleep 2\n'
         + 'ST=$($SUDO systemctl is-active "$SVC" 2>/dev/null || true)\n'
         + 'echo "NX_STATE=$ST"\n'
+        + _READ_STATUS_SH
         + 'if [ "$ST" != "active" ] && [ "$ST" != "activating" ]; then\n'
         + '  $SUDO journalctl -u "$SVC" -n 8 --no-pager -o cat 2>/dev/null | while IFS= read -r line; do echo "NX_LOG:$line"; done\n'
         + 'fi\n'
@@ -912,6 +1055,7 @@ def install_bot(ctx: Any, bot_id: int, cfg: VpsConfig, progress: Callable[[str],
         "state": status.get("state") or "unknown",
         "message": status.get("message") or "",
         "enabled": status.get("enabled") or "",
+        "discord": status.get("discord") or {},
         "config_hash": fingerprint,
         "steps": steps,
     }
