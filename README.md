@@ -10,7 +10,8 @@ Application Windows de bureau (PySide6) : interface 100 % française, thème som
 
 ## 1. Lancer l'application
 
-- **Exécutable** : `dist\NX-DisBuild.exe` (aucune installation Python nécessaire).
+- **Télécharger** : [dernière version publiée sur GitHub Releases](https://github.com/NXT-DEVOFF/NX-DisBuild/releases/latest) : `NX-DisBuild.exe` et son empreinte `NX-DisBuild.exe.sha256` (aucune installation Python nécessaire).
+- **Exécutable construit localement** : `dist\NX-DisBuild.exe`.
 - **Depuis les sources** :
 
 ```bash

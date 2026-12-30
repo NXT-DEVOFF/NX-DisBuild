@@ -18,18 +18,20 @@ un accès Internet sur le VPS (pour installer `discord.py`) et le compte `root` 
 
 ## 2. Installation de l'exécutable (recommandée)
 
-1. Copiez `dist\NX-DisBuild.exe` où vous le souhaitez (par exemple sur le Bureau ou dans `C:\Program Files\NX-DisBuild\`).
-2. Double-cliquez sur `NX-DisBuild.exe`. La fenêtre s'ouvre sur le Tableau de bord.
-3. Vérification facultative en ligne de commande :
+1. Téléchargez `NX-DisBuild.exe` depuis la dernière version publiée : https://github.com/NXT-DEVOFF/NX-DisBuild/releases/latest (le fichier `NX-DisBuild.exe.sha256` donne son empreinte SHA-256 ; après une construction locale, l'exécutable se trouve dans `dist\NX-DisBuild.exe`).
+2. Copiez `NX-DisBuild.exe` où vous le souhaitez (par exemple sur le Bureau ou dans `C:\Program Files\NX-DisBuild\`).
+3. Double-cliquez sur `NX-DisBuild.exe`. La fenêtre s'ouvre sur le Tableau de bord.
+4. Vérification facultative en ligne de commande :
 
 ```bat
 NX-DisBuild.exe --self-test
 ```
 
-L'autotest (11 vérifications) contrôle : interface PySide6 (thème, icônes SVG), moteur Discord (vraie bibliothèque `discord.py` + modules `nx_discord`),
+L'autotest (13 vérifications) contrôle : interface PySide6 (thème, icônes SVG), moteur Discord (vraie bibliothèque `discord.py` + modules `nx_discord`),
 base SQLite, coffre Windows (écriture/lecture/suppression d'un secret de test), les 10 modèles, le flux sauvegarde/restauration,
 le générateur d'images local, le gestionnaire de permissions, les générateurs de contenu, l'hébergement VPS (module SSH `paramiko`,
-bundle du bot autonome, script du service systemd, chargement du bot hors ligne) et le chargement des 12 pages dans la fenêtre principale.
+bundle du bot autonome, script du service systemd, chargement du bot hors ligne), le chargement des 12 pages dans la fenêtre principale,
+les alertes Windows (bot VPS, activité synchronisée) et les mises à jour de l'application (GitHub Releases).
 Code de sortie `0` si tout est conforme.
 Pour obtenir un rapport texte : définissez `NXDISBUILD_SELFTEST_OUT=C:\chemin\rapport.txt` avant de lancer `--self-test`.
 
