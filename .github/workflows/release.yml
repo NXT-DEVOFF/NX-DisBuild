@@ -8,8 +8,9 @@ name: Publication d'une version
 # (v1.1.0-beta.1) est publiée comme pré-version : la vérification des mises à jour de
 # l'application lit GitHub « latest », qui ignore les pré-versions.
 # Le workflow peut aussi être lancé à la main (onglet Actions → Run workflow) avec une
-# étiquette pour remplacer ses fichiers joints et mettre à jour ses notes ; le code est
-# alors construit depuis la référence indiquée (branche principale si elle est vide).
+# étiquette pour remplacer ses fichiers joints et mettre à jour ses notes ; le code et les
+# notes sont lus dans la référence construite (celle du workflow, branche principale par
+# défaut, ou celle indiquée dans l'entrée ref).
 on:
   push:
     tags:
@@ -21,7 +22,7 @@ on:
         required: true
         type: string
       ref:
-        description: "Référence du code à construire (vide = branche principale)"
+        description: "Référence du code à construire (vide = référence du workflow, branche principale par défaut)"
         required: false
         default: ""
         type: string
