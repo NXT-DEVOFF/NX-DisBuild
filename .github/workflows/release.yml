@@ -2,8 +2,9 @@ name: Publication d'une version
 
 # Publie une version dans GitHub Releases. Pour publier : mettez à jour APP_VERSION dans
 # core/paths.py (par exemple 1.1.0), validez, créez l'étiquette v1.1.0 puis poussez-la.
-# L'exécutable Windows est construit, testé, joint à la version avec son empreinte SHA-256,
-# et les notes de version sont générées à partir des commits. Une étiquette avec suffixe
+# L'exécutable Windows est construit, testé, joint à la version avec son empreinte SHA-256.
+# Les notes de version viennent de .github/release-notes/<étiquette>.md si ce fichier existe,
+# sinon elles sont générées à partir des commits. Une étiquette avec suffixe
 # (v1.1.0-beta.1) est publiée comme pré-version : la vérification des mises à jour de
 # l'application lit GitHub « latest », qui ignore les pré-versions.
 on:
@@ -81,12 +82,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
+          $notesFile = ".github/release-notes/$tag.md"
+          $assets = @("dist/NX-DisBuild.exe", "dist/NX-DisBuild.exe.sha256")
+          $pre = @()
+          if ($tag -match '-') { $pre = @("--prerelease") }
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Version $tag déjà publiée : mise à jour des fichiers joints."
-            gh release upload $tag "dist/NX-DisBuild.exe" "dist/NX-DisBuild.exe.sha256" --clobber
-          } elseif ($tag -match '-') {
-            gh release create $tag "dist/NX-DisBuild.exe" "dist/NX-DisBuild.exe.sha256" --title "NX-DisBuild $tag" --generate-notes --verify-tag --prerelease
+            gh release upload $tag @assets --clobber
+            if (Test-Path $notesFile) {
+              gh release edit $tag --notes-file $notesFile
+            }
+          } elseif (Test-Path $notesFile) {
+            gh release create $tag @assets --title "NX-DisBuild $tag" --notes-file $notesFile --verify-tag @pre
           } else {
-            gh release create $tag "dist/NX-DisBuild.exe" "dist/NX-DisBuild.exe.sha256" --title "NX-DisBuild $tag" --generate-notes --verify-tag
+            gh release create $tag @assets --title "NX-DisBuild $tag" --generate-notes --verify-tag @pre
           }
