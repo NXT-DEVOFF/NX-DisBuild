@@ -401,6 +401,304 @@ def run_self_test() -> int:
             emit(f"         {len(PAGE_MODULES)} pages chargées dans la fenêtre principale")
         check("Pages de l'interface (fenêtre principale)", c_pages)
 
+        # 11. Alertes Windows : bot VPS déconnecté ou en erreur, activité VPS synchronisée
+        def c_alerts() -> None:
+            import json as _json
+            from PySide6.QtWidgets import QApplication
+            from core import alerts as alert_rules
+            from core import vps
+            from core.context import AppContext
+            from ui.main_window import MainWindow
+            from ui.theme import apply_theme
+
+            assert alert_rules.vps_bot_problem("running", {"state": "connected"}) == ""
+            assert alert_rules.vps_bot_problem("running", {"state": "disconnected"}) == "discord:disconnected"
+            assert alert_rules.vps_bot_problem("running", {"state": "error"}) == "discord:error"
+            assert alert_rules.vps_bot_problem("error", {"state": "error"}) == "service:error"
+            assert alert_rules.vps_bot_problem("stopped", {"state": "disconnected"}) == ""
+            assert alert_rules.vps_bot_problem("stopped", {"state": "error"}) == "discord:error"
+            assert alert_rules.vps_bot_problem("running", {"state": "unknown"}) == ""
+            assert alert_rules.vps_bot_problem("unknown", {}) is None
+
+            app = QApplication.instance() or QApplication([])
+            apply_theme(app)
+            prev_dir = os.environ.get("NXDISBUILD_DATA_DIR")
+            os.environ["NXDISBUILD_DATA_DIR"] = os.path.join(tmp, "alertes_data")
+            actx = AppContext()
+            if prev_dir is None:
+                os.environ.pop("NXDISBUILD_DATA_DIR", None)
+            else:
+                os.environ["NXDISBUILD_DATA_DIR"] = prev_dir
+            alert_bot = actx.db.add_bot("Bot alertes")
+            actx.db.update_bot(alert_bot, application_id="123456789012345678")
+            vps.update_bot_meta(actx.db, alert_bot, host="vps")
+            win = MainWindow(actx)
+            try:
+                notifier = win.notifier
+                base = len(notifier.history)
+                connected = {"state": "connected", "message": "Connecté à Discord en tant que Bot#1."}
+                disconnected = {"state": "disconnected", "message": "Déconnecté de Discord."}
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=connected)
+                assert len(notifier.history) == base, notifier.history[base:]
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=disconnected)
+                assert len(notifier.history) == base + 1, notifier.history[base:]
+                first = notifier.history[-1]
+                assert first["title"] == "Bot VPS déconnecté" and "Bot alertes" in first["message"] \
+                    and "Déconnecté de Discord." in first["message"], first
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=disconnected)
+                assert len(notifier.history) == base + 1, "alerte de déconnexion répétée"
+                win.set_bot_remote_state(alert_bot, "unknown", "VPS injoignable", notify=False)
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=disconnected)
+                assert len(notifier.history) == base + 1, "alerte répétée après un VPS injoignable"
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=connected)
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS",
+                                         discord={"state": "error", "message": "Jeton de bot invalide ou révoqué."})
+                assert len(notifier.history) == base + 2 and notifier.history[-1]["title"] == "Bot VPS en erreur Discord", notifier.history[base:]
+                win.set_bot_remote_state(alert_bot, "error", "Erreur du service sur le VPS.",
+                                         discord={"state": "error", "message": "Jeton de bot invalide ou révoqué."})
+                assert len(notifier.history) == base + 3 and notifier.history[-1]["title"] == "Bot VPS en erreur", notifier.history[base:]
+                win.set_bot_remote_state(alert_bot, "stopped", "Arrêté sur le VPS",
+                                         discord={"state": "disconnected", "message": "Non connecté à Discord (service arrêté sur le VPS)."})
+                assert len(notifier.history) == base + 3, "arrêt normal signalé comme une panne"
+                # Activité synchronisée : un ticket, un avertissement et une sanction nouveaux → trois alertes
+                activity_result = {"new": {
+                    "tickets": [{"kind": "tickets", "bot_id": alert_bot, "subject": "Support", "opener_name": "Alice", "opener_id": "1"}],
+                    "warnings": [{"kind": "warnings", "bot_id": alert_bot, "member_name": "Bob", "member_id": "2", "reason": "Spam"}],
+                    "sanctions": [{"kind": "sanctions", "bot_id": alert_bot, "member_name": "Bob", "member_id": "2", "type": "ban", "reason": "Spam"}],
+                }}
+                win._on_vps_activity_done(activity_result, manual=False)
+                titles = [e["title"] for e in notifier.history[base + 3:]]
+                assert titles == ["Nouveau ticket", "Nouvel avertissement", "Nouvelle sanction"], titles
+                assert "« Support » par Alice" in notifier.history[base + 3]["message"] \
+                    and "Bot alertes" in notifier.history[base + 3]["message"], notifier.history[base + 3]
+                assert "Bob — Spam" in notifier.history[base + 4]["message"] and "Bannissement : Bob" in notifier.history[base + 5]["message"], notifier.history[base + 4:]
+                # Option désactivée : plus aucune notification Windows
+                actx.settings.set("windows_notifications", False)
+                quiet = len(notifier.history)
+                win.set_bot_remote_state(alert_bot, "running", "Actif", discord=connected)
+                win.set_bot_remote_state(alert_bot, "running", "Actif", discord=disconnected)
+                win._on_vps_activity_done(activity_result, manual=False)
+                assert len(notifier.history) == quiet, "notification émise alors que les alertes Windows sont désactivées"
+                actx.settings.set("windows_notifications", True)
+                # Arrêt inopiné d'un bot actif connecté → alerte ; arrêt demandé depuis l'application → silence
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=connected)
+                before_stop = len(notifier.history)
+                stopped_disc = {"state": "disconnected", "message": "Non connecté à Discord (service arrêté sur le VPS)."}
+                win.set_bot_remote_state(alert_bot, "stopped", "Arrêté sur le VPS", discord=stopped_disc)
+                assert len(notifier.history) == before_stop + 1, notifier.history[before_stop:]
+                assert notifier.history[-1]["title"] == "Bot VPS arrêté" and "Bot alertes" in notifier.history[-1]["message"], notifier.history[-1]
+                win.set_bot_remote_state(alert_bot, "running", "Actif sur le VPS", discord=connected)
+                before_expected = len(notifier.history)
+                win.expect_vps_stop(alert_bot)
+                win.set_bot_remote_state(alert_bot, "stopped", "Arrêté sur le VPS", discord=stopped_disc)
+                win.clear_vps_stop_expectation(alert_bot)
+                assert len(notifier.history) == before_expected, "arrêt demandé depuis l'application signalé comme panne"
+                # Vérification réelle facultative : VPS interrogé par SSH (état des bots + activité importée)
+                live_host = (os.environ.get("NXDISBUILD_SELFTEST_VPS_HOST") or "").strip()
+                if live_host:
+                    live_cfg = vps.VpsConfig(
+                        host=live_host, port=int(os.environ.get("NXDISBUILD_SELFTEST_VPS_PORT") or 22),
+                        user=(os.environ.get("NXDISBUILD_SELFTEST_VPS_USER") or "root").strip(),
+                        auth="password", password=os.environ.get("NXDISBUILD_SELFTEST_VPS_PASSWORD") or "")
+                    live_ids = [int(x) for x in (os.environ.get("NXDISBUILD_SELFTEST_VPS_BOTS") or "").replace(" ", ",").split(",")
+                                if x.strip()]
+                    assert live_ids, "NXDISBUILD_SELFTEST_VPS_BOTS manquant"
+                    win._vps_bot_problems.clear()
+                    win._vps_expected_stop.clear()
+                    # 1) Activité réellement lue sur le VPS (SSH) puis importée → alertes Windows
+                    live_before = len(notifier.history)
+                    live_res = vps.sync_activity(actx, live_cfg, live_ids)
+                    assert live_res["bots"] == len(live_ids) and not live_res["errors"], live_res
+                    live_new = live_res.get("new") if isinstance(live_res.get("new"), dict) else {}
+                    for kind in ("tickets", "warnings", "sanctions"):
+                        assert len(live_new.get(kind) or []) == live_res[kind]["added"], live_res
+                    win._on_vps_activity_done(live_res, manual=False)
+                    live_titles = [e["title"] for e in notifier.history[live_before:]]
+                    expected_titles: list[str] = []
+                    if live_res["tickets"]["added"]:
+                        n = live_res["tickets"]["added"]
+                        expected_titles.append("Nouveau ticket" if n == 1 else f"{n} nouveaux tickets")
+                    if live_res["warnings"]["added"]:
+                        n = live_res["warnings"]["added"]
+                        expected_titles.append("Nouvel avertissement" if n == 1 else f"{n} nouveaux avertissements")
+                    if live_res["sanctions"]["added"]:
+                        n = live_res["sanctions"]["added"]
+                        expected_titles.append("Nouvelle sanction" if n == 1 else f"{n} nouvelles sanctions")
+                    assert live_titles == expected_titles, (live_titles, expected_titles, live_res)
+                    emit(f"         VPS réel {live_host} : activité importée, alertes Windows "
+                         f"{', '.join(live_titles) if live_titles else 'aucune (rien de nouveau)'}")
+                    for entry in notifier.history[live_before:]:
+                        emit(f"           alerte : {entry['title']} — {entry['message'][:150]}")
+                    # 2) États réels des bots VPS → alerte pour chaque bot en erreur ou déconnecté
+                    live_status = vps.status_many(live_cfg, live_ids)
+                    states_before = len(notifier.history)
+                    live_connected: list[int] = []
+                    live_broken = False
+                    for lid in live_ids:
+                        st_live = live_status.get(lid) or {}
+                        assert st_live.get("state") in ("running", "starting", "stopped", "error", "not_installed"), st_live
+                        disc_live = st_live.get("discord") if isinstance(st_live.get("discord"), dict) else {}
+                        assert disc_live.get("state") in tuple(vps._DISCORD_CONNECTIONS) + ("unknown",), disc_live
+                        win.set_bot_remote_state(lid, st_live.get("state") or "unknown", st_live.get("message") or "",
+                                                 discord=disc_live, notify=False)
+                        if st_live.get("state") == "running" and disc_live.get("state") == "connected":
+                            live_connected.append(lid)
+                        if alert_rules.vps_bot_problem(st_live.get("state"), disc_live):
+                            live_broken = True
+                    state_alerts = notifier.history[states_before:]
+                    for entry in state_alerts:
+                        emit(f"         VPS réel, alerte Windows : {entry['title']} — {entry['message'][:150]}")
+                    if live_broken:
+                        assert state_alerts, "bot VPS réellement en erreur sans alerte Windows"
+                    # 3) Déconnexion d'un bot réellement connecté : transition vérifiée dans la fenêtre réelle
+                    if live_connected:
+                        cid = live_connected[0]
+                        before_disc = len(notifier.history)
+                        drop = {"state": "disconnected", "message": "Déconnexion de la passerelle Discord (vérification autotest)."}
+                        win.set_bot_remote_state(cid, "running", "Actif sur le VPS", discord=drop, notify=False)
+                        assert len(notifier.history) == before_disc + 1, notifier.history[before_disc:]
+                        assert notifier.history[-1]["title"] == "Bot VPS déconnecté", notifier.history[-1]
+                        win.set_bot_remote_state(cid, "running", "Actif sur le VPS", discord=drop, notify=False)
+                        assert len(notifier.history) == before_disc + 1, "alerte de déconnexion répétée"
+                        emit(f"         VPS réel {live_host}, bot {cid} : connecté puis déconnecté → alerte Windows « Bot VPS déconnecté »")
+                log_path = (os.environ.get("NXDISBUILD_NOTIFY_LOG") or "").strip()
+                if log_path:
+                    assert os.path.exists(log_path), f"journal des notifications absent : {log_path}"
+                    with open(log_path, encoding="utf-8") as fh:
+                        entries = [_json.loads(ln) for ln in fh.read().splitlines() if ln.strip()]
+                    assert entries and all("title" in e and "delivered" in e for e in entries), entries[:3]
+                    delivered = sum(1 for e in entries if e.get("delivered"))
+                    emit(f"         journal des notifications : {len(entries)} entrée(s), {delivered} remise(s) à Windows")
+                emit(f"         zone de notification Windows : "
+                     f"{'disponible' if notifier.available else 'indisponible (alertes journalisées seulement)'}, "
+                     f"{len(notifier.history)} alerte(s) émise(s) pendant l'autotest")
+            finally:
+                win.close()
+                win.deleteLater()
+                app.processEvents()
+        check("Alertes Windows (bot VPS, activité synchronisée)", c_alerts)
+
+        # 12. Mises à jour de l'application : versions GitHub Releases, API et affichage
+        def c_updates() -> None:
+            from PySide6.QtWidgets import QApplication
+            from core import paths, updates
+            from core.context import AppContext
+            from core.settings import DEFAULTS
+            from ui.main_window import MainWindow
+            from ui.theme import apply_theme
+
+            assert DEFAULTS.get("check_updates") is True, "vérification des mises à jour désactivée par défaut"
+            # Règles de version (étiquettes GitHub vX.Y.Z, pré-versions, nombres à plusieurs chiffres)
+            assert updates.parse_version("v1.2.3") == ((1, 2, 3), "")
+            assert updates.parse_version("1.0.0-beta.1") == ((1, 0, 0), "beta.1")
+            assert updates.parse_version("n'importe quoi") is None
+            assert updates.compare_versions("1.0.0", "v1.0.0") == 0
+            assert updates.compare_versions("1.2.0", "1.10.0") == -1
+            assert updates.compare_versions("2.0.0", "1.9.9") == 1
+            assert updates.compare_versions("1.0.0-beta.2", "1.0.0-beta.10") == -1
+            assert updates.compare_versions("1.0.0", "1.0.0-beta.1") == 1
+            assert updates.compare_versions("1.0.0", "illisible") is None
+            assert updates.is_newer("v1.1.0", "1.0.0") and not updates.is_newer("v1.0.0", "1.0.0")
+            assert not updates.is_newer("v0.9.0", "1.0.0")
+            # Réponse de l'API GitHub Releases : notes, page de la version, date convertie en heure locale
+            payload = {
+                "tag_name": "v9.9.9", "name": "NX-DisBuild v9.9.9",
+                "html_url": "https://github.com/NXT-DEVOFF/NX-DisBuild/releases/tag/v9.9.9",
+                "published_at": "2026-12-30T10:00:00Z", "body": "Nouveautés de la version 9.9.9.",
+            }
+            rel = updates.release_from_payload(payload)
+            assert rel["version"] == "9.9.9" and rel["url"].endswith("/releases/tag/v9.9.9"), rel
+            assert "9.9.9" in rel["notes"] and len(rel["published_at"]) == 19 and "T" not in rel["published_at"], rel
+            assert updates.release_from_payload(dict(payload, html_url=""))["url"] == rel["url"]
+            for bad in ({"tag_name": "invalide"}, [], "texte"):
+                try:
+                    updates.release_from_payload(bad)
+                    raise AssertionError(f"réponse GitHub invalide acceptée : {bad!r}")
+                except updates.UpdateError:
+                    pass
+            fake_new = {"tag": "v9.9.9", "version": "9.9.9", "url": rel["url"], "published_at": rel["published_at"],
+                        "notes": rel["notes"]}
+            res_new = updates.check_for_update(current="1.0.0", fetch=lambda **_kw: dict(fake_new))
+            assert res_new["available"] and res_new["version"] == "9.9.9" and res_new["url"] == rel["url"], res_new
+            res_same = updates.check_for_update(current="9.9.9", fetch=lambda **_kw: dict(fake_new))
+            assert not res_same["available"], res_same
+            res_older = updates.check_for_update(current="10.0.0", fetch=lambda **_kw: dict(fake_new))
+            assert not res_older["available"], res_older
+            try:
+                updates.check_for_update(current="illisible", fetch=lambda **_kw: dict(fake_new))
+                raise AssertionError("version installée illisible acceptée")
+            except updates.UpdateError:
+                pass
+            # Affichage dans la fenêtre réelle : pastille, alerte Windows, carte Paramètres
+            app = QApplication.instance() or QApplication([])
+            apply_theme(app)
+            prev_dir = os.environ.get("NXDISBUILD_DATA_DIR")
+            os.environ["NXDISBUILD_DATA_DIR"] = os.path.join(tmp, "maj_data")
+            uctx = AppContext()
+            if prev_dir is None:
+                os.environ.pop("NXDISBUILD_DATA_DIR", None)
+            else:
+                os.environ["NXDISBUILD_DATA_DIR"] = prev_dir
+            win = MainWindow(uctx)
+            try:
+                assert win.top_update_pill.isHidden(), "pastille de mise à jour visible avant toute vérification"
+                base = len(win.notifier.history)
+                win._on_update_check_done(res_new, manual=False)
+                assert win.update_state["state"] == "done" and win.update_state["available"], win.update_state
+                assert not win.top_update_pill.isHidden(), "pastille de mise à jour masquée"
+                assert "9.9.9" in win.top_update_pill.text(), win.top_update_pill.text()
+                assert len(win.notifier.history) == base + 1, win.notifier.history[base:]
+                alert = win.notifier.history[-1]
+                assert alert["title"] == "Mise à jour disponible" and "9.9.9" in alert["message"], alert
+                win._on_update_check_done(res_new, manual=False)
+                assert len(win.notifier.history) == base + 1, "alerte de mise à jour répétée"
+                win.navigate("settings", section="data")
+                app.processEvents()
+                sp = win.pages["settings"]
+                assert "9.9.9" in sp._update_pill.text(), sp._update_pill.text()
+                assert not sp._update_download_btn.isHidden(), "bouton de téléchargement masqué"
+                assert "9.9.9" in sp._update_detail.text(), sp._update_detail.text()
+                # Échec d'une nouvelle vérification alors qu'une version est déjà connue : le téléchargement reste proposé
+                win._on_update_check_failed("Connexion à GitHub impossible. Vérifiez votre connexion Internet.", manual=True)
+                app.processEvents()
+                assert win.update_state["state"] == "error" and win.update_state["available"], win.update_state
+                assert not win.top_update_pill.isHidden(), "pastille masquée après un échec de vérification"
+                assert "9.9.9" in sp._update_pill.text() and not sp._update_download_btn.isHidden(), sp._update_pill.text()
+                assert "Connexion à GitHub impossible" in sp._update_detail.text(), sp._update_detail.text()
+                win._on_update_check_done(res_same, manual=True)
+                app.processEvents()
+                assert not win.update_state["available"] and win.top_update_pill.isHidden(), win.update_state
+                assert "À jour" in sp._update_pill.text(), sp._update_pill.text()
+                assert sp._update_download_btn.isHidden(), "bouton de téléchargement encore visible"
+                win._on_update_check_failed("Connexion à GitHub impossible. Vérifiez votre connexion Internet.", manual=True)
+                app.processEvents()
+                assert win.update_state["state"] == "error", win.update_state
+                assert "impossible" in sp._update_pill.text().lower(), sp._update_pill.text()
+                assert "Connexion à GitHub impossible" in sp._update_detail.text(), sp._update_detail.text()
+                # Option désactivée : plus de vérification automatique au lancement
+                uctx.settings.set("check_updates", False)
+                assert uctx.settings.get("check_updates") is False
+                # Vérification réelle facultative de l'API (GitHub Releases ou serveur de test)
+                live_api = (os.environ.get("NXDISBUILD_SELFTEST_UPDATE_API") or "").strip()
+                if live_api:
+                    try:
+                        live_res = updates.check_for_update(current=paths.APP_VERSION, api_url=live_api)
+                    except updates.UpdateError as exc:
+                        assert len(str(exc)) > 10, exc
+                        emit(f"         API de mise à jour {live_api} : {exc}")
+                    else:
+                        win._on_update_check_done(live_res, manual=True)
+                        app.processEvents()
+                        assert win.update_state["state"] == "done", win.update_state
+                        emit(f"         API de mise à jour {live_api} : dernière version {live_res['version']} — "
+                             f"{'mise à jour disponible' if live_res['available'] else 'application à jour'}")
+                        emit(f"           alerte : {win.notifier.history[-1]['title']} — {win.notifier.history[-1]['message'][:150]}")
+            finally:
+                win.close()
+                win.deleteLater()
+                app.processEvents()
+        check("Mises à jour de l'application (GitHub Releases)", c_updates)
+
         try:
             ctx.close()
         except Exception:

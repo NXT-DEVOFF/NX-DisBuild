@@ -739,6 +739,7 @@ class AppDialog(QDialog):
     def __init__(self, parent: QWidget | None = None, title: str = "", *, icon_name: str | None = None,
                  width: int = 540, height: int | None = None, icon_color: str = COLORS["accent"]):
         super().__init__(parent)
+        self.setWindowTitle(title or "NX-DisBuild")
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setModal(True)

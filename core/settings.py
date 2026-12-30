@@ -35,6 +35,8 @@ DEFAULTS: dict[str, Any] = {
     "nvidia_models_fetched_at": None,
     "active_server_id": None,
     "confirm_sensitive": True,
+    "windows_notifications": True,
+    "check_updates": True,
     "animations": True,
     "invite_admin": True,
     "last_image_engine": "nim",

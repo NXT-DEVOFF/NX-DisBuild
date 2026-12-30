@@ -15,13 +15,16 @@ from PySide6.QtWidgets import (
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from core import paths
+from core import alerts as alert_rules
+from core import paths, updates
 from core.context import AppContext
 from core.engine import engine_module
+from core.utils import now_iso, open_url
 from ui.components import Pill, ScrollArea, btn, icon_button, refresh_style, reposition_toasts, show_toast
 from ui.icons import icon, logo_icon, logo_pixmap, pixmap
+from ui.notifications import WindowsNotifier
 from ui.theme import COLORS
-from ui.workers import FnWorker, vps_sync_task
+from ui.workers import FnWorker, vps_status_task, vps_sync_task
 
 # Threads de synchronisation VPS encore actifs à la fermeture : laissés vivre jusqu'à la fin du processus.
 _ORPHAN_WORKERS: list[Any] = []
@@ -76,6 +79,7 @@ class MainWindow(QMainWindow):
     bot_event_signal = Signal(str)
     VPS_ACTIVITY_SYNC_INTERVAL_MS = 60000  # synchronisation régulière de l'activité des bots VPS
     VPS_ACTIVITY_MIN_GAP_S = 15.0  # délai minimal entre deux synchronisations automatiques
+    VPS_STATUS_POLL_MS = 25000  # surveillance de l'état des bots VPS en arrière-plan (alertes Windows)
 
     def __init__(self, ctx: AppContext):
         super().__init__()
@@ -95,6 +99,21 @@ class MainWindow(QMainWindow):
         self.vps_activity_worker: FnWorker | None = None
         self._vps_activity_attempt_at = 0.0
         self.vps_activity_synced_at = 0.0
+        # Surveillance de l'état des bots hébergés sur le VPS et alertes Windows.
+        self.vps_status_worker: FnWorker | None = None
+        self._vps_bot_problems: dict[int, str] = {}
+        # Arrêts demandés depuis l'application (bot_id → fin de validité monotone) : aucune alerte de panne.
+        self._vps_expected_stop: dict[int, float] = {}
+        self._closing = False
+        # Vérification des mises à jour de l'application (GitHub Releases).
+        self.update_worker: FnWorker | None = None
+        self._update_autocheck_started = False
+        self._update_announced: set[str] = set()
+        self.update_state: dict[str, Any] = {
+            "state": "idle", "available": False, "current": paths.APP_VERSION, "latest": "", "version": "",
+            "url": updates.LATEST_RELEASE_PAGE_URL, "error": "", "checked_at": "", "published_at": "",
+            "notes": "", "manual": False,
+        }
 
         self.setWindowTitle("NX-DisBuild — Studio de serveurs Discord par IA")
         self.setWindowIcon(logo_icon())
@@ -109,6 +128,7 @@ class MainWindow(QMainWindow):
         self.ctx.set_notifier(self.notify_signal.emit)
 
         self._build_ui()
+        self.notifier = WindowsNotifier(self)
         self._restore_geometry()
         self._update_topbar_for_width()
         self.refresh_server_combo()
@@ -117,6 +137,10 @@ class MainWindow(QMainWindow):
         self._vps_sync_timer.setInterval(self.VPS_ACTIVITY_SYNC_INTERVAL_MS)
         self._vps_sync_timer.timeout.connect(self._vps_activity_tick)
         self._vps_sync_timer.start()
+        self._vps_status_timer = QTimer(self)
+        self._vps_status_timer.setInterval(self.VPS_STATUS_POLL_MS)
+        self._vps_status_timer.timeout.connect(self._vps_status_tick)
+        self._vps_status_timer.start()
         self.navigate("dashboard")
 
     # ------------------------------------------------------------------ UI
@@ -281,6 +305,12 @@ class MainWindow(QMainWindow):
         self.top_bot_pill.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.top_bot_pill.mouseReleaseEvent = lambda ev: self.navigate("bots")  # type: ignore[method-assign]
         lay.addWidget(self.top_bot_pill)
+        self.top_update_pill = Pill("Mise à jour disponible", "warn", "download")
+        self.top_update_pill.setToolTip("Une nouvelle version de NX-DisBuild est publiée sur GitHub. Cliquez pour l'ouvrir dans Paramètres & sécurité.")
+        self.top_update_pill.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.top_update_pill.mouseReleaseEvent = lambda ev: self.navigate("settings", section="data")  # type: ignore[method-assign]
+        self.top_update_pill.hide()
+        lay.addWidget(self.top_update_pill)
         return bar
 
     # -------------------------------------------------------------- navigation
@@ -366,12 +396,9 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------- synchronisation du VPS
     def _vps_activity_tick(self) -> None:
-        """Synchronisation régulière : ignorée quand la fenêtre est réduite ou masquée."""
-        try:
-            if not self.isVisible() or self.isMinimized():
-                return
-        except Exception:
-            pass
+        """Synchronisation régulière, y compris fenêtre réduite : les alertes Windows restent actives."""
+        if self._closing:
+            return
         self.sync_vps_activity(manual=False)
 
     def sync_vps_activity(self, manual: bool = False) -> None:
@@ -441,10 +468,228 @@ class MainWindow(QMainWindow):
                 self.toast(f"Synchronisation VPS terminée : {text}.", "success")
         elif added:
             self.toast(f"VPS : {text}.", "info")
+        for alert in self._activity_alerts(res):
+            self._windows_alert(alert["title"], alert["body"], alert["kind"])
+
+    def _activity_alerts(self, res: dict[str, Any]) -> list[dict[str, str]]:
+        """Alertes Windows pour les nouveaux tickets, avertissements et sanctions importés du VPS."""
+        try:
+            bots = {int(b["id"]): str(b.get("name") or "") for b in self.ctx.db.list_bots()}
+        except Exception:
+            bots = {}
+        return alert_rules.activity_alerts(res, bots)
 
     def _on_vps_activity_failed(self, message: str, manual: bool) -> None:
         if manual:
             self.toast(f"Synchronisation du VPS impossible : {str(message)[:180]}", "error")
+
+    # ------------------------------------------------------- alertes Windows
+    def notifications_enabled(self) -> bool:
+        """Vrai quand les alertes Windows sont activées dans les paramètres (activées par défaut)."""
+        try:
+            return bool(self.ctx.settings.get("windows_notifications", True))
+        except Exception:
+            return True
+
+    def _windows_alert(self, title: str, body: str, kind: str = "info") -> bool:
+        """Envoie une notification Windows si l'option est active et que la fenêtre n'est pas consultée."""
+        if not self.notifications_enabled():
+            return False
+        try:
+            if self.isActiveWindow() and not self.isMinimized():
+                return False  # la fenêtre affiche déjà le toast intégré
+        except Exception:
+            pass
+        try:
+            return bool(self.notifier.notify(title, body, kind))
+        except Exception:
+            return False
+
+    def expect_vps_stop(self, bot_id: int, seconds: float = 300.0) -> None:
+        """Signale une opération qui arrête ou redémarre le bot : aucun avertissement de panne pendant ce temps."""
+        self._vps_expected_stop[int(bot_id)] = time.monotonic() + max(1.0, float(seconds))
+
+    def clear_vps_stop_expectation(self, bot_id: int) -> None:
+        self._vps_expected_stop.pop(int(bot_id), None)
+
+    def _check_vps_bot_alert(self, bot_id: int, state: Any, message: Any, discord: dict[str, Any],
+                             prev_state: Any = None, prev_discord: Any = None) -> None:
+        """Alerte (toast et notification Windows) quand un bot VPS se déconnecte, s'arrête ou tombe en erreur."""
+        service = str(state or "").strip().lower()
+        conn = str((discord or {}).get("state") or "").strip().lower() if isinstance(discord, dict) else ""
+        expected_until = self._vps_expected_stop.get(bot_id)
+        expected = expected_until is not None and time.monotonic() <= expected_until
+        if expected_until is not None and not expected:
+            self._vps_expected_stop.pop(bot_id, None)
+        if expected and service in ("stopped", "not_installed"):
+            # Arrêt ou désinstallation demandés depuis l'application : aucune alerte.
+            self._vps_expected_stop.pop(bot_id, None)
+            self._vps_bot_problems.pop(bot_id, None)
+            return
+        problem = alert_rules.vps_bot_problem(state, discord)
+        if problem is None:
+            return  # VPS injoignable : aucune observation, le problème mémorisé est conservé
+        if not problem and not expected and service == "stopped" and conn == "disconnected":
+            prev_service = str(prev_state or "").strip().lower()
+            prev_conn = str((prev_discord or {}).get("state") or "").strip().lower() if isinstance(prev_discord, dict) else ""
+            if prev_service == "running" and prev_conn in ("connected", "connecting", "reconnecting"):
+                problem = "stopped:unexpected"  # bot actif et connecté, arrêté sans erreur (arrêt subi)
+        previous = self._vps_bot_problems.get(bot_id, "")
+        if problem == previous:
+            return
+        if not problem:
+            self._vps_bot_problems.pop(bot_id, None)
+            return
+        self._vps_bot_problems[bot_id] = problem
+        bot = self.ctx.db.get_bot(bot_id) or {}
+        name = str(bot.get("name") or f"Bot {bot_id}")
+        alert = alert_rules.vps_bot_alert(name, state, message, discord, problem)
+        if not alert:
+            return
+        self.toast(f"{alert['title']} : {alert['body']}", alert["kind"])
+        self._windows_alert(alert["title"], alert["body"], alert["kind"])
+
+    # ------------------------------------------------- surveillance des bots VPS
+    def _vps_status_tick(self) -> None:
+        """Interroge l'état des bots VPS même en arrière-plan (la page Bots le fait déjà quand elle est visible)."""
+        if self._closing or self.vps_status_worker is not None:
+            return
+        page = self.pages.get("bots")
+        if self._current_page == "bots" and page is not None:
+            try:
+                if page.isVisible() and not self.isMinimized():
+                    return  # la page Bots actualise elle-même les états toutes les 25 s
+            except Exception:
+                pass
+        if not self.notifications_enabled() and self._current_page != "bots":
+            return
+        from core import vps as vps_core
+        try:
+            cfg = vps_core.load_config(self.ctx)
+        except Exception:
+            return
+        if cfg is None or not vps_core.is_configured(cfg):
+            return
+        bot_ids = vps_core.hosted_bot_ids(self.ctx)
+        if not bot_ids:
+            return
+        worker = FnWorker(vps_status_task, cfg, bot_ids)
+        worker.done.connect(self._on_vps_status_poll_done)
+        worker.failed.connect(self._on_vps_status_poll_failed)
+        worker.finished.connect(self._on_vps_status_poll_finished)
+        self.vps_status_worker = worker
+        worker.start()
+
+    def _on_vps_status_poll_finished(self) -> None:
+        if self.vps_status_worker is not None and not self.vps_status_worker.isRunning():
+            self.vps_status_worker = None
+
+    def _on_vps_status_poll_done(self, result: Any) -> None:
+        if self._closing:
+            return
+        data = result if isinstance(result, dict) else {}
+        changed = False
+        for bid, st in data.items():
+            if not isinstance(st, dict):
+                continue
+            self.set_bot_remote_state(int(bid), st.get("state") or "unknown", st.get("message") or "",
+                                      discord=st.get("discord") if isinstance(st.get("discord"), dict) else {},
+                                      notify=False)
+            changed = True
+        if changed:
+            self.refresh_status_pills()
+
+    def _on_vps_status_poll_failed(self, _message: str) -> None:
+        """VPS injoignable : l'état précédent est conservé et aucune alerte de bot n'est émise.
+
+        La référence au worker est libérée par `_on_vps_status_poll_finished` (thread terminé).
+        """
+
+    # ---------------------------------------------------------- mises à jour
+    def check_for_updates(self, manual: bool = False) -> bool:
+        """Interroge GitHub Releases en arrière-plan (au lancement ou depuis Paramètres & sécurité)."""
+        if self._closing:
+            return False
+        if self.update_worker is not None and self.update_worker.isRunning():
+            if manual:
+                self.toast("Vérification des mises à jour déjà en cours…", "info")
+            return False
+        self.update_state = {**self.update_state, "state": "checking", "error": "", "manual": bool(manual)}
+        self._sync_update_ui()
+        worker = FnWorker(updates.check_for_update, paths.APP_VERSION)
+        worker.done.connect(lambda result, m=manual: self._on_update_check_done(result, m))
+        worker.failed.connect(lambda message, m=manual: self._on_update_check_failed(message, m))
+        worker.finished.connect(self._on_update_worker_finished)
+        self.update_worker = worker
+        worker.start()
+        return True
+
+    def _on_update_worker_finished(self) -> None:
+        if self.update_worker is not None and not self.update_worker.isRunning():
+            self.update_worker = None
+
+    def _on_update_check_done(self, result: Any, manual: bool = False) -> None:
+        if self._closing:
+            return
+        res = result if isinstance(result, dict) else {}
+        available = bool(res.get("available"))
+        version = str(res.get("version") or res.get("latest") or "").strip()
+        current = str(res.get("current") or paths.APP_VERSION)
+        self.update_state = {
+            "state": "done",
+            "available": available,
+            "current": current,
+            "latest": str(res.get("latest") or version),
+            "version": version,
+            "url": str(res.get("url") or updates.LATEST_RELEASE_PAGE_URL),
+            "published_at": str(res.get("published_at") or ""),
+            "notes": str(res.get("notes") or ""),
+            "error": "",
+            "checked_at": str(res.get("checked_at") or now_iso()),
+            "manual": bool(manual),
+        }
+        self._sync_update_ui()
+        if available:
+            if manual or version not in self._update_announced:
+                self._update_announced.add(version)
+                body = f"NX-DisBuild {version} est disponible (version installée : {current})."
+                self.toast(f"Mise à jour disponible : {body}", "info")
+                self._windows_alert("Mise à jour disponible", f"{body} Ouvrez Paramètres & sécurité pour la télécharger.", "info")
+        elif manual:
+            self.toast(f"NX-DisBuild est à jour (version {current}).", "success")
+
+    def _on_update_check_failed(self, message: Any, manual: bool = False) -> None:
+        if self._closing:
+            return
+        text = str(message or "erreur inconnue").strip()
+        self.update_state = {**self.update_state, "state": "error", "error": text,
+                             "checked_at": now_iso(), "manual": bool(manual)}
+        self._sync_update_ui()
+        if manual:
+            self.toast(f"Vérification des mises à jour impossible : {text[:180]}", "error")
+
+    def _sync_update_ui(self) -> None:
+        try:
+            available = bool(self.update_state.get("available"))
+            if available:
+                version = self.update_state.get("version") or self.update_state.get("latest") or ""
+                self.top_update_pill.set(f"Mise à jour {version} disponible", "warn", "download")
+                self.top_update_pill.setToolTip(
+                    f"NX-DisBuild {version} est publié sur GitHub. Cliquez pour l'ouvrir dans Paramètres & sécurité."
+                )
+            self.top_update_pill.setVisible(available)
+        except Exception:
+            pass
+        page = self.pages.get("settings")
+        if page is not None and hasattr(page, "refresh_update_ui"):
+            try:
+                page.refresh_update_ui()  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    def open_release_page(self) -> None:
+        """Ouvre la page GitHub Releases de la dernière version publiée."""
+        open_url(str(self.update_state.get("url") or updates.LATEST_RELEASE_PAGE_URL))
 
     # ------------------------------------------------------------- barre serveur
     def refresh_server_combo(self) -> None:
@@ -558,9 +803,17 @@ class MainWindow(QMainWindow):
 
     def set_bot_remote_state(self, bot_id: int, state: str, message: str = "", *, discord: dict[str, Any] | None = None,
                              notify: bool = True) -> None:
-        """Mémorise l'état d'un bot hébergé sur un VPS : service systemd et connexion Discord réelle."""
-        self.bot_remote[int(bot_id)] = (str(state or "unknown"), str(message or ""))
-        self.bot_remote_discord[int(bot_id)] = dict(discord) if isinstance(discord, dict) else {}
+        """Mémorise l'état d'un bot hébergé sur un VPS : service systemd et connexion Discord réelle.
+
+        Une déconnexion ou une erreur (service ou Discord) déclenche une alerte, une seule fois par épisode.
+        """
+        bid = int(bot_id)
+        discord_data = dict(discord) if isinstance(discord, dict) else {}
+        prev_state = self.bot_remote.get(bid, (None, ""))[0]
+        prev_discord = self.bot_remote_discord.get(bid) or {}
+        self.bot_remote[bid] = (str(state or "unknown"), str(message or ""))
+        self.bot_remote_discord[bid] = discord_data
+        self._check_vps_bot_alert(bid, state, message, discord_data, prev_state, prev_discord)
         if not notify:
             return
         self.refresh_status_pills()
@@ -573,6 +826,8 @@ class MainWindow(QMainWindow):
 
     def clear_bot_remote_state(self, bot_id: int) -> None:
         self.bot_remote_discord.pop(int(bot_id), None)
+        self._vps_bot_problems.pop(int(bot_id), None)
+        self._vps_expected_stop.pop(int(bot_id), None)
         if self.bot_remote.pop(int(bot_id), None) is not None:
             self.refresh_status_pills()
 
@@ -609,6 +864,19 @@ class MainWindow(QMainWindow):
                 pass
 
     # ------------------------------------------------------------- évènements
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        if self._update_autocheck_started:
+            return
+        self._update_autocheck_started = True
+        # Fenêtre réellement affichée (jamais pendant l'autotest) : vérification des mises à jour au lancement.
+        try:
+            enabled = bool(self.ctx.settings.get("check_updates", True))
+        except Exception:
+            enabled = True
+        if enabled:
+            QTimer.singleShot(3000, lambda: self.check_for_updates(manual=False))
+
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         self._update_topbar_for_width()
@@ -750,12 +1018,16 @@ class MainWindow(QMainWindow):
             pass
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
         try:
             self._vps_sync_timer.stop()
+            self._vps_status_timer.stop()
         except Exception:
             pass
-        worker = self.vps_activity_worker
-        if worker is not None:
+        for attr in ("vps_activity_worker", "vps_status_worker", "update_worker"):
+            worker = getattr(self, attr, None)
+            if worker is None:
+                continue
             for sig in (worker.done, worker.failed, worker.finished):
                 try:
                     sig.disconnect()
@@ -769,7 +1041,11 @@ class MainWindow(QMainWindow):
                     _ORPHAN_WORKERS.append(worker)
             except Exception:
                 pass
-            self.vps_activity_worker = None
+            setattr(self, attr, None)
+        try:
+            self.notifier.shutdown()
+        except Exception:
+            pass
         for page in list(self.pages.values()):
             if hasattr(page, "on_close"):
                 try:

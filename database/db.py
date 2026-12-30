@@ -549,12 +549,14 @@ class Database:
             cache[key] = resolved
         return resolved
 
-    def apply_vps_activity(self, bot_id: int | str, activity: dict[str, Any]) -> dict[str, dict[str, int]]:
+    def apply_vps_activity(self, bot_id: int | str, activity: dict[str, Any],
+                           new_items: list[dict[str, Any]] | None = None) -> dict[str, dict[str, int]]:
         """Importe les tickets, avertissements et sanctions enregistrés par un bot hébergé sur le VPS.
 
         L'import est idempotent : chaque ligne distante est reliée à son bot et à son identifiant distant
         (`source_bot_id`, `remote_id`) ; une ligne déjà connue est mise à jour sans doublon.
         Une révocation locale d'avertissement n'est jamais annulée par une synchronisation.
+        Si `new_items` est fourni, chaque ligne nouvellement insérée y est ajoutée (résumé pour les alertes).
         """
         counts: dict[str, dict[str, int]] = {
             "tickets": {"added": 0, "updated": 0},
@@ -575,7 +577,7 @@ class Database:
                         continue
                     for item in rows:
                         if isinstance(item, dict):
-                            handler(bid, item, counts[key], server_cache)
+                            handler(bid, item, counts[key], server_cache, new_items)
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -583,7 +585,8 @@ class Database:
         return counts
 
     def _apply_remote_ticket(self, bot_id: int, item: dict[str, Any], counter: dict[str, int],
-                             server_cache: dict[tuple[str, str], int | None]) -> None:
+                             server_cache: dict[tuple[str, str], int | None],
+                             new_items: list[dict[str, Any]] | None = None) -> None:
         remote_id = _activity_int(item.get("id"))
         if remote_id is None:
             return
@@ -615,6 +618,11 @@ class Database:
                 tuple(fields[c] for c in cols) + (created_at, bot_id, remote_id),
             )
             counter["added"] += 1
+            if new_items is not None:
+                new_items.append({
+                    "kind": "tickets", "bot_id": bot_id, "remote_id": remote_id,
+                    "subject": fields["subject"], "opener_name": fields["opener_name"], "opener_id": fields["opener_id"],
+                })
         elif any(existing[c] != fields[c] for c in cols):
             self._conn.execute(
                 f"UPDATE tickets SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",
@@ -623,7 +631,8 @@ class Database:
             counter["updated"] += 1
 
     def _apply_remote_warning(self, bot_id: int, item: dict[str, Any], counter: dict[str, int],
-                              server_cache: dict[tuple[str, str], int | None]) -> None:
+                              server_cache: dict[tuple[str, str], int | None],
+                              new_items: list[dict[str, Any]] | None = None) -> None:
         remote_id = _activity_int(item.get("id"))
         if remote_id is None:
             return
@@ -650,6 +659,11 @@ class Database:
                 tuple(fields[c] for c in cols) + (created_at, bot_id, remote_id),
             )
             counter["added"] += 1
+            if new_items is not None:
+                new_items.append({
+                    "kind": "warnings", "bot_id": bot_id, "remote_id": remote_id,
+                    "member_name": fields["member_name"], "member_id": fields["member_id"], "reason": fields["reason"],
+                })
             return
         # Une révocation faite dans l'application reste valable après synchronisation.
         local_active = 1 if existing["active"] else 0
@@ -663,7 +677,8 @@ class Database:
             counter["updated"] += 1
 
     def _apply_remote_sanction(self, bot_id: int, item: dict[str, Any], counter: dict[str, int],
-                               server_cache: dict[tuple[str, str], int | None]) -> None:
+                               server_cache: dict[tuple[str, str], int | None],
+                               new_items: list[dict[str, Any]] | None = None) -> None:
         remote_id = _activity_int(item.get("id"))
         if remote_id is None:
             return
@@ -691,6 +706,12 @@ class Database:
                 tuple(fields[c] for c in cols) + (created_at, bot_id, remote_id),
             )
             counter["added"] += 1
+            if new_items is not None:
+                new_items.append({
+                    "kind": "sanctions", "bot_id": bot_id, "remote_id": remote_id,
+                    "member_name": fields["member_name"], "member_id": fields["member_id"],
+                    "type": fields["type"], "reason": fields["reason"], "duration_minutes": fields["duration_minutes"],
+                })
         elif any(existing[c] != fields[c] for c in cols):
             self._conn.execute(
                 f"UPDATE sanctions SET {', '.join(f'{c}=?' for c in cols)} WHERE id=?",

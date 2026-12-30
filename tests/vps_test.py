@@ -583,6 +583,30 @@ def main() -> int:
             _check(res_sync["tickets"] == {"added": 1, "updated": 0}, res_sync)
             _check(res_sync["warnings"] == {"added": 1, "updated": 0}
                    and res_sync["sanctions"] == {"added": 1, "updated": 0}, res_sync)
+            # Alertes Windows : règles de décision et lignes nouvellement importées (sans Qt)
+            from core import alerts as alert_rules
+            _check(alert_rules.vps_bot_problem("running", {"state": "connected"}) == "", "bot connecté signalé en problème")
+            _check(alert_rules.vps_bot_problem("running", {"state": "disconnected"}) == "discord:disconnected", "déconnexion non détectée")
+            _check(alert_rules.vps_bot_problem("running", {"state": "error"}) == "discord:error", "erreur Discord non détectée")
+            _check(alert_rules.vps_bot_problem("error", {"state": "error"}) == "service:error", "service en erreur non détecté")
+            _check(alert_rules.vps_bot_problem("stopped", {"state": "disconnected"}) == "", "arrêt normal signalé comme panne")
+            _check(alert_rules.vps_bot_problem("stopped", {"state": "error"}) == "discord:error", "erreur Discord d'un service arrêté non détectée")
+            _check(alert_rules.vps_bot_problem("running", {"state": "unknown"}) == "", "état inconnu signalé comme panne")
+            _check(alert_rules.vps_bot_problem("unknown", {}) is None, "VPS injoignable traité comme une panne")
+            _check(len(res_sync["new"]["tickets"]) == 1 and res_sync["new"]["tickets"][0]["subject"] == "Support"
+                   and res_sync["new"]["tickets"][0]["opener_name"] == "Membre", res_sync["new"])
+            _check(len(res_sync["new"]["warnings"]) == 1 and len(res_sync["new"]["sanctions"]) == 1, res_sync["new"])
+            sync_alerts = alert_rules.activity_alerts(res_sync, {bot_id: "Bot VPS test"})
+            _check([a["title"] for a in sync_alerts] == ["Nouveau ticket", "Nouvel avertissement", "Nouvelle sanction"], sync_alerts)
+            _check("« Support » par Membre" in sync_alerts[0]["body"] and "VPS · Bot VPS test" in sync_alerts[0]["body"], sync_alerts[0])
+            _check("Membre — Mot interdit : test" in sync_alerts[1]["body"], sync_alerts[1])
+            _check("Avertissement : Membre — Mot interdit : test" in sync_alerts[2]["body"], sync_alerts[2])
+            _check(alert_rules.vps_bot_alert("Bot VPS test", "running", "", {"state": "disconnected", "message": "Déconnecté de Discord."},
+                                             "discord:disconnected")["title"] == "Bot VPS déconnecté")
+            _check(alert_rules.vps_bot_alert("Bot VPS test", "error", "Service en erreur", {"state": "error"},
+                                             "service:error")["title"] == "Bot VPS en erreur")
+            _check(alert_rules.vps_bot_alert("Bot VPS test", "stopped", "", {"state": "disconnected"},
+                                             "stopped:unexpected")["title"] == "Bot VPS arrêté")
             tickets = {t["remote_id"]: t for t in ctx.db.list_tickets() if t.get("source_bot_id") == bot_id}
             _check(tickets.get(tid) and tickets[tid]["status"] == "closed"
                    and tickets[tid]["claimed_by"] == "Staff#1", tickets)
@@ -601,6 +625,7 @@ def main() -> int:
             _check(res_sync2["tickets"] == {"added": 0, "updated": 0}
                    and res_sync2["warnings"] == {"added": 0, "updated": 0}
                    and res_sync2["sanctions"] == {"added": 0, "updated": 0}, res_sync2)
+            _check(not any(res_sync2["new"].values()) and alert_rules.activity_alerts(res_sync2) == [], "éléments déjà connus signalés comme nouveaux")
             # Nouvelles lignes et mise à jour côté VPS
             store2 = mod.RemoteStore(rc, state_path=local_state)
             t2 = store2.add_ticket(None, "111", "556", "support", "support", "Via guilde", "43", "Membre 2")
@@ -611,6 +636,11 @@ def main() -> int:
             res_sync3 = vps.sync_activity(ctx, cfg, [bot_id])
             _check(res_sync3["tickets"] == {"added": 1, "updated": 1}, res_sync3)
             _check(res_sync3["warnings"]["added"] == 1 and res_sync3["sanctions"]["added"] == 1, res_sync3)
+            _check(len(res_sync3["new"]["tickets"]) == 1 and res_sync3["new"]["tickets"][0]["subject"] == "Via guilde", res_sync3["new"])
+            _check(len(res_sync3["new"]["sanctions"]) == 1 and res_sync3["new"]["sanctions"][0]["type"] == "ban", res_sync3["new"])
+            alerts3 = alert_rules.activity_alerts(res_sync3, {bot_id: "Bot VPS test"})
+            _check([a["title"] for a in alerts3] == ["Nouveau ticket", "Nouvel avertissement", "Nouvelle sanction"], alerts3)
+            _check("Bannissement : Membre 2 — Spam" in alerts3[2]["body"], alerts3[2])
             _check(ctx.db.get_ticket(tickets[tid]["id"])["claimed_by"] == "Staff#2", "ticket non mis à jour")
             by_remote = {t["remote_id"]: t for t in ctx.db.list_tickets() if t.get("source_bot_id") == bot_id}
             _check(by_remote[t2]["server_id"] == sid, "serveur non résolu par la guilde")

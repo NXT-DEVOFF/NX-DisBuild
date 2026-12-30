@@ -56,9 +56,20 @@ Développement : PyInstaller, pytest.
 ```bash
 .venv\Scripts\python.exe tests\smoke_core.py          # fondations (modèles, contexte, sauvegardes, moteur, contenus, images)
 .venv\Scripts\python.exe tests\vps_test.py            # hébergement VPS (serveur SSH simulé, sans vrai VPS ni vrai jeton)
+.venv\Scripts\python.exe tests\updates_test.py        # mises à jour (API GitHub Releases simulée en local)
 .venv\Scripts\python.exe main.py --self-test          # autotest complet
 .venv\Scripts\python.exe -m compileall -q main.py core ai generators templates backups database security discord ui
 ```
+
+À chaque poussée sur GitHub, le workflow `.github/workflows/ci.yml` exécute ces étapes sur un poste Windows (`windows-latest`, Python 3.12), construit l'exécutable, lance son autotest et le publie en artefact (`NX-DisBuild-windows`).
+
+### Publier une version dans GitHub Releases
+
+1. Modifiez `APP_VERSION` dans `core/paths.py` (par exemple `1.1.0`), validez et poussez.
+2. Créez l'étiquette correspondante et poussez-la : `git tag v1.1.0` puis `git push origin v1.1.0`.
+3. Le workflow `.github/workflows/release.yml` vérifie que l'étiquette vaut `v` + `APP_VERSION`, rejoue les tests et l'autotest, construit `NX-DisBuild.exe`, lance son autotest, puis crée la version GitHub Releases avec les notes générées depuis les commits, `NX-DisBuild.exe` et `NX-DisBuild.exe.sha256`. Si la version existe déjà, les fichiers joints sont remplacés. Une étiquette avec suffixe (par exemple `v1.1.0-beta.1`) est publiée comme pré-version, ignorée par la vérification des mises à jour.
+
+Les applications installées détectent la nouvelle version au lancement (option **Paramètres & sécurité → Général → Vérifier les mises à jour au démarrage**, activée par défaut) ou avec le bouton **Vérifier les mises à jour** dans **Paramètres & sécurité → Données & à propos**. La carte **Mises à jour de NX-DisBuild** affiche alors la version publiée, ses nouveautés et ouvre la page GitHub de la version pour télécharger le nouvel exécutable.
 
 ---
 

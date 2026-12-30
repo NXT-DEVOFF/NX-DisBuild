@@ -1218,7 +1218,8 @@ def sync_activity(ctx: Any, cfg: VpsConfig, bot_ids: list[int] | None = None) ->
     """Synchronise dans la base locale les tickets, avertissements et sanctions des bots hébergés sur le VPS.
 
     Une seule connexion SSH est ouverte pour tous les bots. Un bot illisible n'empêche pas les autres ;
-    son erreur est placée dans `errors[bot_id]`. Retourne les compteurs d'ajouts et de mises à jour.
+    son erreur est placée dans `errors[bot_id]`. Retourne les compteurs d'ajouts et de mises à jour,
+    ainsi que `new` (lignes nouvellement importées, utilisées pour les alertes Windows).
     """
     require_config(cfg)
     ids = [int(b) for b in (bot_ids if bot_ids is not None else hosted_bot_ids(ctx))]
@@ -1227,6 +1228,7 @@ def sync_activity(ctx: Any, cfg: VpsConfig, bot_ids: list[int] | None = None) ->
         "tickets": {"added": 0, "updated": 0},
         "warnings": {"added": 0, "updated": 0},
         "sanctions": {"added": 0, "updated": 0},
+        "new": {"tickets": [], "warnings": [], "sanctions": []},
         "errors": {},
     }
     if not ids:
@@ -1238,10 +1240,15 @@ def sync_activity(ctx: Any, cfg: VpsConfig, bot_ids: list[int] | None = None) ->
             except VpsError as exc:
                 result["errors"][bid] = exc.details or exc.message
                 continue
-            counts = ctx.db.apply_vps_activity(bid, activity)
+            new_items: list[dict[str, Any]] = []
+            counts = ctx.db.apply_vps_activity(bid, activity, new_items)
             for key in ("tickets", "warnings", "sanctions"):
                 result[key]["added"] += int(counts[key]["added"])
                 result[key]["updated"] += int(counts[key]["updated"])
+            for item in new_items:
+                bucket = result["new"].get(item.get("kind"))
+                if isinstance(bucket, list):
+                    bucket.append(item)
             result["bots"] += 1
     added = sum(result[k]["added"] for k in ("tickets", "warnings", "sanctions"))
     updated = sum(result[k]["updated"] for k in ("tickets", "warnings", "sanctions"))

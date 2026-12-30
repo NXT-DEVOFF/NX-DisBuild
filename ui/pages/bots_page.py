@@ -1415,6 +1415,7 @@ class BotsPage(QWidget):
             self._open_vps_dialog(bot)
             return
         self._vps_busy[bot_id] = "Installation en cours"
+        self.main.expect_vps_stop(bot_id)  # redémarrage pendant l'installation : pas d'alerte de panne
         self._refresh_selected(bot_id)
         self.main.toast(f"Installation du bot « {bot['name']} » sur le VPS {cfg.label}…", "info")
 
@@ -1431,14 +1432,17 @@ class BotsPage(QWidget):
         def _done(res: Any) -> None:
             self._vps_busy.pop(bot_id, None)
             if self._closing:
+                self.main.clear_vps_stop_expectation(bot_id)
                 return
             data = res if isinstance(res, dict) else {}
             state = self._vps_apply_install_result(bot_id, data, cfg, log_action="Bot installé sur le VPS")
+            self.main.clear_vps_stop_expectation(bot_id)
             self.main.toast(f"Bot « {bot['name']} » installé sur le VPS ({_VPS_TEXT.get(state, state)}).",
                             "success" if state == "running" else "info")
 
         def _failed(msg: str) -> None:
             self._vps_busy.pop(bot_id, None)
+            self.main.clear_vps_stop_expectation(bot_id)
             if self._closing:
                 return
             self.ctx.log("vps", "Installation sur le VPS échouée", bot["name"], "error", {"vps": cfg.label})
@@ -1473,6 +1477,7 @@ class BotsPage(QWidget):
         self._vps_bulk_busy = True
         for bid in ids:
             self._vps_busy[bid] = "Mise à jour en cours"
+            self.main.expect_vps_stop(bid, seconds=120.0 * count + 60.0)  # redémarrages : pas d'alerte de panne
         self._rebuild_list()
         if self._selected_id is not None:
             self._update_detail_state(self.ctx.db.get_bot(self._selected_id))
@@ -1493,9 +1498,14 @@ class BotsPage(QWidget):
             for bid in ids:
                 self._vps_busy.pop(bid, None)
 
+        def _clear_expectations() -> None:
+            for bid in ids:
+                self.main.clear_vps_stop_expectation(bid)
+
         def _done(res: Any) -> None:
             _cleanup_busy()
             if self._closing:
+                _clear_expectations()
                 return
             data = res if isinstance(res, dict) else {}
             raw_results = data.get("results") if isinstance(data.get("results"), dict) else {}
@@ -1534,9 +1544,11 @@ class BotsPage(QWidget):
                       kind="warning", details="\n\n".join(failed_details))
             else:
                 self.main.toast(f"Tout mettre à jour sur le VPS : {ok} bot{'s' if ok > 1 else ''} mis à jour.", "success")
+            _clear_expectations()
 
         def _failed(msg: str) -> None:
             _cleanup_busy()
+            _clear_expectations()
             if self._closing:
                 return
             self._rebuild_list()
@@ -1566,11 +1578,14 @@ class BotsPage(QWidget):
         labels = {"start": "Démarrage", "stop": "Arrêt", "uninstall": "Désinstallation"}
         label_action = labels.get(action, "Opération")
         self._vps_busy[bot_id] = f"{label_action} en cours"
+        if action in ("stop", "uninstall"):
+            self.main.expect_vps_stop(bot_id)  # arrêt demandé : pas d'alerte de déconnexion
         self._refresh_selected(bot_id)
 
         def _done(res: Any) -> None:
             self._vps_busy.pop(bot_id, None)
             if self._closing:
+                self.main.clear_vps_stop_expectation(bot_id)
                 return
             data = res if isinstance(res, dict) else {}
             state = data.get("state") or "unknown"
@@ -1580,6 +1595,7 @@ class BotsPage(QWidget):
                 self.ctx.log("vps", "Bot désinstallé du VPS", bot["name"], "success", {"vps": cfg.label})
                 self.main.toast(f"Bot « {bot['name']} » désinstallé du VPS.", "success")
                 self.main.set_bot_remote_state(bot_id, "not_installed", "Non installé sur le VPS", discord={})
+                self.main.clear_vps_stop_expectation(bot_id)
                 return
             logs = str(data.get("logs") or "")
             ok = (action == "start" and state in ("running", "starting")) or (action == "stop" and state in ("stopped", "not_installed"))
@@ -1592,9 +1608,11 @@ class BotsPage(QWidget):
                 self.main.toast(f"{label_action} : {bot['name']} — {message or _VPS_TEXT.get(state, state)}.", "success" if ok else "info")
             self.main.set_bot_remote_state(bot_id, state, message,
                                            discord=data.get("discord") if isinstance(data.get("discord"), dict) else {})
+            self.main.clear_vps_stop_expectation(bot_id)
 
         def _failed(msg: str) -> None:
             self._vps_busy.pop(bot_id, None)
+            self.main.clear_vps_stop_expectation(bot_id)
             if self._closing:
                 return
             self.ctx.log("vps", f"{label_action} sur le VPS échoué", bot["name"], "error", {"vps": cfg.label})

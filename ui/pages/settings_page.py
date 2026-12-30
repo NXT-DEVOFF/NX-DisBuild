@@ -301,6 +301,13 @@ class SettingsPage(QWidget):
             ("invite_admin", "Lien d'invitation administrateur par défaut",
              "Génère les liens d'invitation des bots avec la permission Administrateur (plus simple, moins restrictif). "
              "Désactivez cette option pour utiliser uniquement les permissions minimales recommandées."),
+            ("windows_notifications", "Alertes Windows",
+             "Notification Windows (zone de notification) quand un bot hébergé sur le VPS se déconnecte ou tombe en erreur, "
+             "et quand un nouveau ticket, avertissement ou sanction est synchronisé. Les alertes s'affichent quand la "
+             "fenêtre NX-DisBuild n'est pas active."),
+            ("check_updates", "Vérifier les mises à jour au démarrage",
+             "Interroge GitHub Releases au lancement de l'application et signale une nouvelle version publiée de "
+             "NX-DisBuild (pastille dans la barre supérieure et carte « Mises à jour » dans Données & à propos)."),
         ]
         for idx, (key, title, desc) in enumerate(items):
             if idx > 0:
@@ -474,6 +481,23 @@ class SettingsPage(QWidget):
             None,
         ))
         sa.add(maint_card)
+
+        updates_card = Card(padding=18, spacing=10)
+        updates_card.add(self._card_head("download", COLORS["accent"], "Mises à jour de NX-DisBuild"))
+        updates_card.add(muted(
+            "NX-DisBuild interroge GitHub Releases pour savoir si une nouvelle version est publiée. Quand une version "
+            "est disponible, le bouton ouvre sa page GitHub où l'exécutable Windows se télécharge."
+        ))
+        self._update_pill = Pill(f"Version {paths.APP_VERSION}", "muted", "info")
+        updates_card.add(row(self._update_pill, None))
+        self._update_detail = small("")
+        self._update_detail.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        updates_card.add(self._update_detail)
+        self._update_download_btn = btn("Télécharger la mise à jour", "download", "primary", on_click=self._open_update_page)
+        self._update_check_btn = btn("Vérifier les mises à jour", "refresh", "soft", on_click=self._check_updates)
+        self._update_download_btn.hide()
+        updates_card.add(row(self._update_download_btn, self._update_check_btn, None, spacing=8))
+        sa.add(updates_card)
 
         about_card = Card(padding=20, spacing=10)
         head = QWidget()
@@ -674,6 +698,7 @@ class SettingsPage(QWidget):
             ("warnings", "Avertissements"), ("sanctions", "Sanctions"), ("operations", "Opérations"),
         ):
             self._stats_flow.addWidget(self._stat_tile(stats.get(key, 0), text))
+        self.refresh_update_ui()
 
     # =====================================================================
     # Actions
@@ -681,6 +706,87 @@ class SettingsPage(QWidget):
     def _open_path(self, path: Any) -> None:
         try:
             open_in_explorer(path)
+        except Exception as exc:
+            self.main.toast(f"Ouverture impossible : {exc}", "error")
+
+    # --- mises à jour
+    def refresh_update_ui(self) -> None:
+        """Affiche l'état de la vérification des mises à jour (dernière version publiée sur GitHub)."""
+        if not hasattr(self, "_update_pill"):
+            return
+        info = getattr(self.main, "update_state", None)
+        info = info if isinstance(info, dict) else {}
+        phase = str(info.get("state") or "idle")
+        current = str(info.get("current") or paths.APP_VERSION)
+        version = str(info.get("version") or "").strip()
+        detail = ""
+        if phase == "checking":
+            self._update_pill.set("Vérification…", "accent", "refresh")
+            detail = "Recherche de la dernière version publiée sur GitHub…"
+            self._update_download_btn.hide()
+            self._update_check_btn.setEnabled(False)
+        else:
+            self._update_check_btn.setEnabled(True)
+            if phase == "done" and info.get("available"):
+                self._update_pill.set(f"Version {version} disponible", "warn", "download")
+                detail = f"Version installée : {current}. Dernière version publiée sur GitHub : {version}"
+                published = info.get("published_at")
+                if published:
+                    detail += f" ({human_datetime(str(published))})"
+                detail += "."
+                notes = " ".join(str(info.get("notes") or "").split())
+                if notes:
+                    detail += f"\nNouveautés : {notes[:500]}{'…' if len(notes) > 500 else ''}"
+                self._update_download_btn.show()
+            elif phase == "done":
+                self._update_pill.set(f"À jour · version {current}", "ok", "check")
+                detail = f"Version installée : {current}. Aucune version plus récente n'est publiée sur GitHub."
+                self._update_download_btn.hide()
+            elif phase == "error":
+                error = str(info.get("error") or "erreur inconnue")
+                if info.get("available") and version:
+                    # Une version plus récente est déjà connue : le téléchargement reste proposé.
+                    self._update_pill.set(f"Version {version} disponible", "warn", "download")
+                    detail = (f"Version installée : {current}. Dernière version publiée sur GitHub : {version}.\n"
+                              f"La dernière vérification a échoué : {error}")
+                    self._update_download_btn.show()
+                elif "Aucune version" in error:
+                    self._update_pill.set("Aucune version publiée", "muted", "info")
+                    detail = f"{error} Version installée : {current}."
+                    self._update_download_btn.hide()
+                else:
+                    self._update_pill.set("Vérification impossible", "warn", "warning")
+                    detail = f"{error} Version installée : {current}."
+                    self._update_download_btn.hide()
+            else:
+                self._update_pill.set(f"Version {current}", "muted", "info")
+                try:
+                    auto = bool(self.ctx.settings.get("check_updates", True))
+                except Exception:
+                    auto = True
+                if auto:
+                    detail = ("La vérification est lancée automatiquement au démarrage de l'application. "
+                              "Cliquez sur « Vérifier les mises à jour » pour la lancer maintenant.")
+                else:
+                    detail = ("La vérification automatique au démarrage est désactivée (onglet Général). "
+                              "Cliquez sur « Vérifier les mises à jour » pour rechercher une nouvelle version.")
+                self._update_download_btn.hide()
+        checked = info.get("checked_at")
+        if phase in ("done", "error") and checked:
+            detail = (detail + "\n" if detail else "") + f"Dernière vérification : {human_datetime(str(checked))}."
+        self._update_detail.setText(detail)
+        self._update_detail.setVisible(bool(detail))
+
+    def _check_updates(self) -> None:
+        try:
+            self.main.check_for_updates(manual=True)
+        except Exception as exc:
+            self.main.toast(f"Vérification impossible : {exc}", "error")
+        self.refresh_update_ui()
+
+    def _open_update_page(self) -> None:
+        try:
+            self.main.open_release_page()
         except Exception as exc:
             self.main.toast(f"Ouverture impossible : {exc}", "error")
 
