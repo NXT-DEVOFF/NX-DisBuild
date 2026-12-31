@@ -673,11 +673,13 @@ class MainWindow(QMainWindow):
             available = bool(self.update_state.get("available"))
             if available:
                 version = self.update_state.get("version") or self.update_state.get("latest") or ""
-                self.top_update_pill.set(f"Mise à jour {version} disponible", "warn", "download")
+                # Texte court : la pastille tient dans la barre supérieure, même fenêtre étroite.
+                self.top_update_pill.set(f"Mise à jour {version}", "warn", "download")
                 self.top_update_pill.setToolTip(
                     f"NX-DisBuild {version} est publié sur GitHub. Cliquez pour l'ouvrir dans Paramètres & sécurité."
                 )
             self.top_update_pill.setVisible(available)
+            self._update_topbar_for_width()
         except Exception:
             pass
         page = self.pages.get("settings")
@@ -958,11 +960,20 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(min(self._DESIGN_MIN_W, fit_w), min(self._DESIGN_MIN_H, fit_h))
 
     def _update_topbar_for_width(self) -> None:
-        """Fenêtre étroite (écran 1366 × 768 à 125 % ou 150 %) : la liste des serveurs se resserre."""
+        """Fenêtre étroite (écran 1366 × 768 à 125 % ou 150 %) : la liste des serveurs se resserre.
+
+        Quand la pastille de mise à jour est visible, la barre a besoin de plus de place : la
+        liste des serveurs se resserre aussi tant que la fenêtre n'est pas assez large.
+        """
         combo = getattr(self, "server_combo", None)
         if combo is None:
             return
-        target = 150 if self.width() < self._DESIGN_MIN_W else 240
+        pill = getattr(self, "top_update_pill", None)
+        update_visible = pill is not None and not pill.isHidden()
+        narrow = self.width() < self._DESIGN_MIN_W or (update_visible and self.width() < self._DESIGN_MIN_W + 120)
+        target = 150 if narrow else 240
+        if update_visible and self.width() < self._DESIGN_MIN_W + 20:
+            target = 110
         if combo.minimumWidth() != target:
             combo.setMinimumWidth(target)
 
