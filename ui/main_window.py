@@ -672,12 +672,20 @@ class MainWindow(QMainWindow):
         try:
             available = bool(self.update_state.get("available"))
             if available:
-                version = self.update_state.get("version") or self.update_state.get("latest") or ""
-                # Texte court : la pastille tient dans la barre supérieure, même fenêtre étroite.
-                self.top_update_pill.set(f"Mise à jour {version}", "warn", "download")
-                self.top_update_pill.setToolTip(
-                    f"NX-DisBuild {version} est publié sur GitHub. Cliquez pour l'ouvrir dans Paramètres & sécurité."
-                )
+                version = str(self.update_state.get("version") or self.update_state.get("latest") or "").strip()
+                # Texte court, version tronquée au-delà de 9 caractères : la pastille tient dans la
+                # barre supérieure, même fenêtre étroite ; le numéro complet reste dans l'infobulle.
+                short = version if len(version) <= 9 else version[:8] + "…"
+                self.top_update_pill.set(f"Mise à jour {short}" if short else "Mise à jour", "warn", "download")
+                if version:
+                    self.top_update_pill.setToolTip(
+                        f"NX-DisBuild {version} est publié sur GitHub. Cliquez pour l'ouvrir dans Paramètres & sécurité."
+                    )
+                else:
+                    self.top_update_pill.setToolTip(
+                        "Une nouvelle version de NX-DisBuild est publiée sur GitHub. "
+                        "Cliquez pour l'ouvrir dans Paramètres & sécurité."
+                    )
             self.top_update_pill.setVisible(available)
             self._update_topbar_for_width()
         except Exception:
@@ -970,10 +978,12 @@ class MainWindow(QMainWindow):
             return
         pill = getattr(self, "top_update_pill", None)
         update_visible = pill is not None and not pill.isHidden()
-        narrow = self.width() < self._DESIGN_MIN_W or (update_visible and self.width() < self._DESIGN_MIN_W + 120)
+        narrow = self.width() < self._DESIGN_MIN_W or (update_visible and self.width() < self._DESIGN_MIN_W + 140)
         target = 150 if narrow else 240
-        if update_visible and self.width() < self._DESIGN_MIN_W + 20:
+        if update_visible and self.width() < self._DESIGN_MIN_W + 40:
             target = 110
+        if update_visible and self.width() < self._DESIGN_MIN_W - 40:
+            target = 90  # écran à fort grossissement : la fenêtre peut être plus étroite que 1160 px
         if combo.minimumWidth() != target:
             combo.setMinimumWidth(target)
 

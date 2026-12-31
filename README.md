@@ -30,7 +30,7 @@ dist\NX-DisBuild.exe --self-test
 
 ### Mises à jour de l'application
 
-NX-DisBuild vérifie au lancement (option **Paramètres & sécurité → Général → Vérifier les mises à jour au démarrage**, activée par défaut) si une version plus récente est publiée dans [GitHub Releases](https://github.com/NXT-DEVOFF/NX-DisBuild/releases). Quand c'est le cas, une pastille « Mise à jour … disponible » apparaît dans la barre supérieure, une alerte Windows est émise si la fenêtre n'est pas active, et **Paramètres & sécurité → Données & à propos → Mises à jour de NX-DisBuild** affiche la version publiée, ses nouveautés et un bouton **Télécharger la mise à jour** qui ouvre la page GitHub de la version (exécutable `NX-DisBuild.exe` et empreinte SHA-256 joints). Le bouton **Vérifier les mises à jour** lance la recherche à tout moment. Aucune donnée n'est envoyée : seule l'API publique GitHub est lue.
+NX-DisBuild vérifie au lancement (option **Paramètres & sécurité → Général → Vérifier les mises à jour au démarrage**, activée par défaut) si une version plus récente est publiée dans [GitHub Releases](https://github.com/NXT-DEVOFF/NX-DisBuild/releases). Quand c'est le cas, une pastille « Mise à jour 1.1.0 » (numéro de la version publiée) apparaît dans la barre supérieure, une alerte Windows est émise si la fenêtre n'est pas active, et **Paramètres & sécurité → Données & à propos → Mises à jour de NX-DisBuild** affiche la version publiée, ses nouveautés et un bouton **Télécharger la mise à jour** qui ouvre la page GitHub de la version (exécutable `NX-DisBuild.exe` et empreinte SHA-256 joints). Le bouton **Vérifier les mises à jour** lance la recherche à tout moment. Aucune donnée n'est envoyée : seule l'API publique GitHub est lue.
 
 ---
 
