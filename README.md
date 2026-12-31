@@ -179,9 +179,9 @@ git tag v1.1.0
 git push origin v1.1.0
 ```
 
-1. Il vérifie que l'étiquette correspond à `APP_VERSION` dans `core/paths.py` (`v1.1.0` pour `1.1.0`). Mettez donc `APP_VERSION` à jour et validez avant de créer l'étiquette.
+1. Il vérifie que l'étiquette vaut `v` + `APP_VERSION` dans `core/paths.py` (`v1.1.0` pour `1.1.0`), ou `v` + `APP_VERSION` suivi d'un suffixe pour une pré-version (`v1.1.0-beta.1` avec `APP_VERSION` = `1.1.0`). Mettez donc `APP_VERSION` à jour et validez avant de créer l'étiquette.
 2. Il rejoue la compilation, les trois tests, l'autotest des sources, construit l'exécutable et lance son autotest.
-3. Il crée la version GitHub Releases `NX-DisBuild v1.1.0` avec les notes de version, l'exécutable `NX-DisBuild.exe` et son empreinte `NX-DisBuild.exe.sha256`. Si la version existe déjà, il remplace les fichiers joints. Une étiquette avec suffixe (par exemple `v1.1.0-beta.1`) est publiée comme pré-version.
+3. Il crée la version GitHub Releases `NX-DisBuild v1.1.0` avec les notes de version, l'exécutable `NX-DisBuild.exe` et son empreinte `NX-DisBuild.exe.sha256`. Si la version existe déjà, il remplace les fichiers joints. Une étiquette avec suffixe après `v` + `APP_VERSION` (par exemple `v1.1.0-beta.1`) est publiée comme pré-version.
 
 Pour rédiger les notes à la main, créez `.github/release-notes/<étiquette>.md` (par exemple `.github/release-notes/v1.0.0.md`) : le workflow utilise ce fichier à la place des notes générées depuis les commits, et il met aussi les notes à jour si la version existe déjà.
 

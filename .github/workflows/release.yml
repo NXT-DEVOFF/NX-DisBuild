@@ -4,9 +4,10 @@ name: Publication d'une version
 # core/paths.py (par exemple 1.1.0), validez, créez l'étiquette v1.1.0 puis poussez-la.
 # L'exécutable Windows est construit, testé, joint à la version avec son empreinte SHA-256.
 # Les notes de version viennent de .github/release-notes/<étiquette>.md si ce fichier existe,
-# sinon elles sont générées à partir des commits. Une étiquette avec suffixe
-# (v1.1.0-beta.1) est publiée comme pré-version : la vérification des mises à jour de
-# l'application lit GitHub « latest », qui ignore les pré-versions.
+# sinon elles sont générées à partir des commits. Une étiquette formée de v + APP_VERSION
+# suivie d'un suffixe (par exemple v1.1.0-beta.1 avec APP_VERSION 1.1.0) est publiée comme
+# pré-version : la vérification des mises à jour de l'application lit GitHub « latest »,
+# qui ignore les pré-versions.
 # Le workflow peut aussi être lancé à la main (onglet Actions → Run workflow) avec une
 # étiquette pour remplacer ses fichiers joints et mettre à jour ses notes ; le code et les
 # notes sont lus dans la référence construite (celle du workflow, branche principale par
@@ -62,10 +63,13 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           version=$(python main.py --version | awk '{print $2}' | tr -d '\r')
-          if [ "v$version" != "$RELEASE_TAG" ]; then
-            echo "::error::Le tag $RELEASE_TAG ne correspond pas à APP_VERSION ($version) dans core/paths.py."
-            exit 1
-          fi
+          case "$RELEASE_TAG" in
+            "v$version"|"v$version"-?*) ;;
+            *)
+              echo "::error::Le tag $RELEASE_TAG ne correspond pas à APP_VERSION ($version) dans core/paths.py (attendu : v$version, ou v$version-<suffixe> pour une pré-version)."
+              exit 1
+              ;;
+          esac
 
       - name: Compiler les sources Python
         run: python -m compileall -q main.py core ai generators templates backups database security discord ui
