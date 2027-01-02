@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "NX-DisBuild"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_PUBLISHER = "NX Studio"
 APP_TAGLINE = "Création et configuration de serveurs Discord par IA"
 
